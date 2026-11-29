@@ -2,6 +2,8 @@
 
 ## 2026-11-29
 
+* **Anthropic follow-ups.** [Messages](apis/anthropic-api.md) accepts
+  mid-conversation system messages and reports JSON extraction failures.
 * **Main-loop replay.** [Load profiles](simulation/load-test-profiles.md) classify
   main-loop and auxiliary calls separately and release active HTTP generation
   requests on disconnect.

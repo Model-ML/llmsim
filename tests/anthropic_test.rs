@@ -71,6 +71,84 @@ async fn get(router: &axum::Router, uri: &str) -> (StatusCode, String) {
 // --- Non-streaming messages ---
 
 #[tokio::test]
+async fn scripted_follow_up_accepts_mid_conversation_effort_update() {
+    let router = router_with_script(Script::new(vec![
+        SimTurn::ToolCalls {
+            calls: vec![SimToolCall {
+                name: "lookup".into(),
+                arguments: json!({"query": "synthetic"}),
+                id: Some("toolu_lookup".into()),
+            }],
+        },
+        SimTurn::Assistant {
+            text: "Found it.".into(),
+        },
+        SimTurn::Assistant {
+            text: "Here are the details.".into(),
+        },
+    ]));
+    let mut messages = vec![json!({"role": "user", "content": "Look this up."})];
+    let request = |messages: &[Value]| {
+        json!({
+            "model": "claude-opus-5-5",
+            "max_tokens": 64,
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "low"},
+            "tools": [{"name": "lookup", "input_schema": {"type": "object"}}],
+            "messages": messages,
+        })
+    };
+    let (status, body) = post_messages(&router, request(&messages)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["stop_reason"], "tool_use");
+    messages.push(json!({"role": "assistant", "content": response["content"]}));
+    messages.push(json!({"role": "user", "content": [{
+        "type": "tool_result", "tool_use_id": "toolu_lookup",
+        "content": [{"type": "text", "text": "synthetic result"}],
+        "is_error": false, "cache_control": {"type": "ephemeral"}
+    }]}));
+    let (status, body) = post_messages(&router, request(&messages)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["stop_reason"], "end_turn");
+    messages.push(json!({"role": "assistant", "content": response["content"]}));
+    messages.push(json!({"role": "system", "content": [], "output_config": {"effort": "high"}}));
+    messages.push(json!({"role": "user", "content": "Tell me more."}));
+
+    let (status, body) = post_messages(&router, request(&messages)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let response: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(response["content"][0]["text"], "Here are the details.");
+
+    let (status, body) = post_count_tokens(&router, request(&messages)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let count: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(count["input_tokens"], response["usage"]["input_tokens"]);
+}
+
+#[tokio::test]
+async fn anthropic_json_rejections_are_counted() {
+    let router = router();
+    let body = json!({
+        "model": "claude-opus-5-5",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": 123}],
+    });
+    let (status, body_text) = post_messages(&router, body.clone()).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(body_text.contains("messages[0].content"), "{body_text}");
+    let (status, _) = post_count_tokens(&router, body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, body) = get(&router, "/llmsim/stats").await;
+    assert_eq!(status, StatusCode::OK);
+    let stats: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(stats["anthropic_json_rejections"], 2);
+    assert_eq!(stats["total_errors"], 2);
+}
+
+#[tokio::test]
 async fn messages_basic_non_streaming() {
     let router = router();
     let (status, body) = post_messages(

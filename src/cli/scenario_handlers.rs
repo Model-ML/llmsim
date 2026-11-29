@@ -165,6 +165,10 @@ pub fn anthropic_conversation(
     }
     for m in &request.messages {
         match (&m.role, &m.content) {
+            (ARole::System, content) => out.push(ConversationMessage::new(
+                MessageRole::System,
+                content.extract_text(),
+            )),
             (ARole::User, AMessageContent::Text(t)) => {
                 out.push(ConversationMessage::new(MessageRole::User, t.clone()))
             }

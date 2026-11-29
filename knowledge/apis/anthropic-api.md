@@ -30,7 +30,7 @@ requests and returning simulated responses.
 |-------|------|----------|-------|
 | `model` | string | yes | Anthropic model ID (see R4) |
 | `max_tokens` | integer | yes | Maximum tokens to generate |
-| `messages` | array | yes | Conversation turns (`user`/`assistant`) |
+| `messages` | array | yes | Conversation turns (`user`/`assistant`) and mid-conversation `system` messages |
 | `system` | string \| array | no | System prompt (string or text blocks) |
 | `temperature` | number | no | |
 | `top_p` | number | no | |
@@ -47,6 +47,9 @@ requests and returning simulated responses.
 content blocks. The simulator MUST tolerate (without erroring) content block
 types it does not interpret, e.g. `image`, `document`, `thinking`, `tool_use`,
 and `tool_result` — only the embedded text contributes to the prompt.
+Mid-conversation `system` messages may have empty content and carry an
+`output_config` update. LLMSim accepts the update and uses the top-level
+`output_config` for generated thinking.
 
 **R1.4**: A non-streaming response MUST have this shape:
 
@@ -176,6 +179,8 @@ model-derived latency profile (Opus/Sonnet/Haiku) from the model ID.
 
 **R6.2**: Each request MUST be recorded in stats under a dedicated
 `messages_requests` counter, in addition to the shared request/token counters.
+JSON extraction failures on Messages and Count Tokens increment
+`anthropic_json_rejections` and `total_errors`, and log the reason at WARN.
 
 ### R7: Extended Thinking and Effort
 

@@ -20,7 +20,7 @@ use crate::script::{ScriptedResponse, SimError, SimToolCall, SimTurn};
 use crate::EndpointType;
 use axum::{
     body::Body,
-    extract::{Path, State},
+    extract::{rejection::JsonRejection, Path, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -54,8 +54,12 @@ pub(super) fn sim_error_to_anthropic_response(err: &SimError) -> Response {
 pub async fn create_message(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(request): Json<MessagesRequest>,
+    request: Result<Json<MessagesRequest>, JsonRejection>,
 ) -> Response {
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(rejection) => return reject_json(&state, "messages", rejection),
+    };
     let request_start = Instant::now();
 
     tracing::info!(
@@ -322,8 +326,12 @@ pub async fn create_message(
 /// report, without generating anything.
 pub async fn count_tokens(
     State(state): State<Arc<AppState>>,
-    Json(request): Json<CountTokensRequest>,
+    request: Result<Json<CountTokensRequest>, JsonRejection>,
 ) -> Response {
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(rejection) => return reject_json(&state, "count_tokens", rejection),
+    };
     if let Err(message) = thinking::validate(
         &request.model,
         None,
@@ -342,6 +350,13 @@ pub async fn count_tokens(
         input_tokens: input_tokens as u32,
     })
     .into_response()
+}
+
+fn reject_json(state: &AppState, endpoint: &str, rejection: JsonRejection) -> Response {
+    let status = rejection.status().as_u16();
+    state.stats.record_anthropic_json_rejection(status);
+    tracing::warn!(endpoint, status, reason = %rejection.body_text(), "Anthropic request JSON rejected");
+    rejection.into_response()
 }
 
 /// Non-streaming scripted path: emits text and/or `tool_use` content blocks,
