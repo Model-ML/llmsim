@@ -92,6 +92,8 @@ pub struct Stats {
     // Error counters
     /// Total errors returned
     pub total_errors: AtomicU64,
+    /// Anthropic request JSON extractor rejections
+    anthropic_json_rejections: AtomicU64,
     /// Rate limit errors (429)
     pub rate_limit_errors: AtomicU64,
     /// Server errors (500)
@@ -147,6 +149,7 @@ impl Stats {
             prompt_tokens: AtomicU64::new(0),
             completion_tokens: AtomicU64::new(0),
             total_errors: AtomicU64::new(0),
+            anthropic_json_rejections: AtomicU64::new(0),
             rate_limit_errors: AtomicU64::new(0),
             server_errors: AtomicU64::new(0),
             timeout_errors: AtomicU64::new(0),
@@ -161,8 +164,12 @@ impl Stats {
 
     /// Record the start of a new request
     pub fn record_request_start(&self, model: &str, is_streaming: bool, endpoint: EndpointType) {
-        self.total_requests.fetch_add(1, ORDERING);
         self.active_requests.fetch_add(1, ORDERING);
+        self.record_started(model, is_streaming, endpoint);
+    }
+
+    pub(crate) fn record_started(&self, model: &str, is_streaming: bool, endpoint: EndpointType) {
+        self.total_requests.fetch_add(1, ORDERING);
 
         if is_streaming {
             self.streaming_requests.fetch_add(1, ORDERING);
@@ -257,6 +264,15 @@ impl Stats {
         completion_tokens: u32,
     ) {
         self.active_requests.fetch_sub(1, ORDERING);
+        self.record_completed(latency, prompt_tokens, completion_tokens);
+    }
+
+    pub(crate) fn record_completed(
+        &self,
+        latency: Duration,
+        prompt_tokens: u32,
+        completion_tokens: u32,
+    ) {
         self.completed_requests.fetch_add(1, ORDERING);
 
         // Update token counts
@@ -299,8 +315,17 @@ impl Stats {
 
     /// Record an error response
     pub fn record_error(&self, status_code: u16) {
-        self.total_errors.fetch_add(1, ORDERING);
         self.active_requests.fetch_sub(1, ORDERING);
+        self.record_failed(status_code);
+    }
+
+    pub(crate) fn record_anthropic_json_rejection(&self, status_code: u16) {
+        self.anthropic_json_rejections.fetch_add(1, ORDERING);
+        self.record_failed(status_code);
+    }
+
+    pub(crate) fn record_failed(&self, status_code: u16) {
+        self.total_errors.fetch_add(1, ORDERING);
 
         match status_code {
             429 => {
@@ -429,6 +454,7 @@ impl Stats {
             completion_tokens: self.completion_tokens.load(ORDERING),
             total_tokens: self.total_tokens(),
             total_errors: self.total_errors.load(ORDERING),
+            anthropic_json_rejections: self.anthropic_json_rejections.load(ORDERING),
             rate_limit_errors: self.rate_limit_errors.load(ORDERING),
             server_errors: self.server_errors.load(ORDERING),
             timeout_errors: self.timeout_errors.load(ORDERING),
@@ -467,6 +493,8 @@ pub struct StatsSnapshot {
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub total_errors: u64,
+    #[serde(default)]
+    pub anthropic_json_rejections: u64,
     pub rate_limit_errors: u64,
     pub server_errors: u64,
     pub timeout_errors: u64,

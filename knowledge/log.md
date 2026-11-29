@@ -1,5 +1,27 @@
 # LLMSim Knowledge Update Log
 
+## 2026-11-29
+
+* **Auxiliary request counts.** [Load profiles](simulation/load-test-profiles.md)
+  report auxiliary generation requests by model and recognized purpose.
+
+* **Day-profile replay.** [Load profiles](simulation/load-test-profiles.md)
+  ignore unclosed marker excerpts across user messages.
+
+* **Agent replay.** [Load profiles](simulation/load-test-profiles.md) resolve tools
+  declared in Responses history, recognize auxiliary control messages, and
+  support schema-specific response delays.
+
+* **Anthropic follow-ups.** [Messages](apis/anthropic-api.md) accepts
+  mid-conversation system messages and reports JSON extraction failures.
+* **Main-loop replay.** [Load profiles](simulation/load-test-profiles.md) classify
+  main-loop and auxiliary calls separately and release active HTTP generation
+  requests on disconnect.
+
+## 2026-11-26
+
+* **Stateless load profiles.** [Inline turn shapes and model profiles](simulation/load-test-profiles.md) support explicit history replay, retry-keyed faults, and per-model output pacing.
+
 ## 2026-11-20
 
 * **HTTP Responses continuation.** [Responses API](apis/responses-api.md) now stores

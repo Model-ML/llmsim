@@ -322,6 +322,7 @@ mod tests {
             completion_tokens: 0,
             total_tokens,
             total_errors: 0,
+            anthropic_json_rejections: 0,
             rate_limit_errors: 0,
             server_errors: 0,
             timeout_errors: 0,

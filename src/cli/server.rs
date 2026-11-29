@@ -41,6 +41,37 @@ pub enum ServerError {
 /// Build the application state for `config`, loading the script and
 /// scenario files it names.
 pub fn build_state(config: Config, stats: SharedStats) -> Result<AppState, ConfigError> {
+    if config
+        .response
+        .shape_main_loop_prompt
+        .as_deref()
+        .is_some_and(|prompt| prompt.trim().is_empty())
+    {
+        return Err(ConfigError::Validation(
+            "response.shape_main_loop_prompt must not be blank".to_string(),
+        ));
+    }
+    if config
+        .response
+        .shape_auxiliary_user_prompt
+        .as_ref()
+        .is_some_and(|prompt| prompt.trim().is_empty())
+    {
+        return Err(ConfigError::Validation(
+            "response.shape_auxiliary_user_prompt must not be blank".to_string(),
+        ));
+    }
+    for (model, schemas) in &config.response_schema_duration_ms {
+        for (schema, duration) in schemas {
+            duration
+                .duration_ms
+                .validate(&format!("response_schema_duration_ms.{model}.{schema}"))
+                .map_err(ConfigError::Validation)?;
+        }
+    }
+    for (pattern, profile) in &config.model_profiles {
+        profile.validate(pattern)?;
+    }
     if config.server.call_log && !super::call_log::is_loopback_ip(&config.server.host) {
         return Err(ConfigError::Validation(
             "server.call_log requires a loopback host".to_string(),
