@@ -1,5 +1,11 @@
 # LLMSim Knowledge Update Log
 
+## 2026-11-29
+
+* **Main-loop replay.** [Load profiles](simulation/load-test-profiles.md) classify
+  main-loop and auxiliary calls separately and release active HTTP generation
+  requests on disconnect.
+
 ## 2026-11-26
 
 * **Stateless load profiles.** [Inline turn shapes and model profiles](simulation/load-test-profiles.md) support explicit history replay, retry-keyed faults, and per-model output pacing.

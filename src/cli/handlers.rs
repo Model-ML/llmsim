@@ -86,8 +86,9 @@ pub(crate) fn generate_responses_result(
     // Scripted mode: take the next turn and reduce it to a text body.
     // (Tool calls in streaming Responses API aren't implemented in v1;
     // see knowledge/simulation/scripted-mode.md.)
-    let content = if let Some(script) = state.script.as_ref() {
-        match script.next_turn() {
+    let reasoning = |tokens| calculate_reasoning_tokens(params.model, params.reasoning, tokens);
+    let (content, budget) = if let Some(script) = state.script.as_ref() {
+        let content = match script.next_turn() {
             ScriptedResponse::Turn(SimTurn::Assistant { text }) => text,
             ScriptedResponse::Turn(SimTurn::Mixed { text, .. }) => text,
             ScriptedResponse::Turn(SimTurn::ToolCalls { .. }) => String::new(),
@@ -100,7 +101,8 @@ pub(crate) fn generate_responses_result(
                 format!("[llmsim scripted error: {}]", err.message())
             }
             ScriptedResponse::Exhausted => "[llmsim script exhausted]".to_string(),
-        }
+        };
+        (content, None)
     } else if let Some(schema) = params
         .text
         .as_ref()
@@ -112,10 +114,18 @@ pub(crate) fn generate_responses_result(
             .get("schema")
             .cloned()
             .unwrap_or_else(|| serde_json::json!({"type": "object"}));
-        crate::forced::json_for_schema(
+        let content = crate::forced::json_for_schema(
             &schema,
             crate::schema_fake::seed_from(input_text.as_bytes()),
-        )
+        );
+        let budget = if params.http && reasoning(2) > 0 {
+            state
+                .config
+                .output_budget(params.model, params.max_output_tokens)
+        } else {
+            None
+        };
+        (content, budget)
     } else {
         // Create a minimal ChatCompletionRequest for the generator
         let chat_request = crate::openai::ChatCompletionRequest {
@@ -139,7 +149,11 @@ pub(crate) fn generate_responses_result(
             reasoning_effort: None,
         };
 
-        state.config.generate_text(&chat_request, params.http)
+        state
+            .config
+            .generate_text(&chat_request, params.http, |budget| {
+                visible_output_budget(budget, reasoning(budget))
+            })
     };
 
     let input_tokens = responses_prompt_tokens_from_text(
@@ -159,8 +173,10 @@ pub(crate) fn generate_responses_result(
     );
 
     // Reasoning tokens
-    let reasoning_tokens =
-        calculate_reasoning_tokens(params.model, params.reasoning, output_tokens);
+    let reasoning_tokens = match budget {
+        Some(budget) if reasoning(2) > 0 => budget.saturating_sub(output_tokens),
+        _ => reasoning(output_tokens),
+    };
 
     let prefill_tokens = input_tokens - cache.cached_tokens as usize;
     let usage = ResponsesUsage {
@@ -220,7 +236,7 @@ pub async fn chat_completions(
     );
 
     // Record request start in stats
-    state.stats.record_request_start(
+    state.stats.record_started(
         &request.model,
         request.stream,
         EndpointType::ChatCompletions,
@@ -247,7 +263,7 @@ pub async fn chat_completions(
         };
 
         // Record error in stats
-        state.stats.record_error(status_code);
+        state.stats.record_failed(status_code);
 
         let mut response = Json(error.to_error_response()).into_response();
         *response.status_mut() = status;
@@ -264,7 +280,7 @@ pub async fn chat_completions(
 
     // Reject image inputs to non-vision models before doing any work.
     if let Err(err) = validate_input_modalities(&request) {
-        state.stats.record_error(400);
+        state.stats.record_failed(400);
         return Ok(err.into_response());
     }
 
@@ -281,14 +297,21 @@ pub async fn chat_completions(
         prompt_tokens,
         max_tokens,
     ) {
-        state.stats.record_error(v_status(&v));
+        state.stats.record_failed(v_status(&v));
         return Ok(super::validation::openai_response(&v, max_param));
     }
 
     let latency = state.config.generation_latency(&request.model);
 
     let tools: Vec<ToolSpec> = request.tools.iter().flatten().map(Into::into).collect();
-    match scenario_handlers::resolve_http(&state, &messages, &tools, &request.model, max_tokens) {
+    match scenario_handlers::resolve_http(
+        &state,
+        &messages,
+        &tools,
+        &request.model,
+        request.stream,
+        max_tokens,
+    ) {
         Ok(Some(step)) => {
             return Ok(handle_scenario_chat_completions(
                 state,
@@ -322,14 +345,6 @@ pub async fn chat_completions(
         return play_chat_turn(state, request, request_start, latency, 0, turn).await;
     }
 
-    let content = state.config.generate_text(&request, true);
-
-    // Count tokens. Reasoning models bill hidden reasoning tokens inside
-    // completion_tokens and break them out in completion_tokens_details.
-    let cache = chat_cache_usage(&state, &request, prompt_tokens);
-    let latency = latency.with_input_tokens(prompt_tokens - cache.cached_tokens as usize);
-    let visible_tokens =
-        crate::count_tokens_default(&content).unwrap_or(content.split_whitespace().count());
     let reasoning = request
         .reasoning_effort
         .clone()
@@ -337,7 +352,20 @@ pub async fn chat_completions(
             effort: Some(effort),
             summary: None,
         });
-    let reasoning_tokens = calculate_reasoning_tokens(&request.model, &reasoning, visible_tokens);
+    let reasoning = |tokens| calculate_reasoning_tokens(&request.model, &reasoning, tokens);
+    let (content, budget) = state.config.generate_text(&request, true, |budget| {
+        visible_output_budget(budget, reasoning(budget))
+    });
+
+    // Hidden reasoning is billed within the profiled completion size.
+    let cache = chat_cache_usage(&state, &request, prompt_tokens);
+    let latency = latency.with_input_tokens(prompt_tokens - cache.cached_tokens as usize);
+    let visible_tokens =
+        crate::count_tokens_default(&content).unwrap_or(content.split_whitespace().count());
+    let reasoning_tokens = match budget {
+        Some(budget) if reasoning(2) > 0 => budget.saturating_sub(visible_tokens),
+        _ => reasoning(visible_tokens),
+    };
     let latency = match request.reasoning_effort.as_deref() {
         Some(effort)
             if is_reasoning_model(&request.model)
@@ -372,7 +400,7 @@ pub async fn chat_completions(
             .latency(latency)
             .usage(usage)
             .on_complete(move || {
-                stats.record_request_end(request_start.elapsed(), prompt_tok, completion_tok);
+                stats.record_completed(request_start.elapsed(), prompt_tok, completion_tok);
             })
             .build()
             .with_output_pacer(pacer);
@@ -396,7 +424,7 @@ pub async fn chat_completions(
         }
 
         // Record request completion
-        state.stats.record_request_end(
+        state.stats.record_completed(
             request_start.elapsed(),
             usage.prompt_tokens,
             usage.completion_tokens,
@@ -421,7 +449,7 @@ async fn handle_scripted_chat_completions(
     let turn = match next {
         ScriptedResponse::Turn(t) => t,
         ScriptedResponse::Exhausted => {
-            state.stats.record_error(500);
+            state.stats.record_failed(500);
             return Ok(sim_error_to_response(&SimError::Other {
                 message: "llmsim script exhausted (on_exhausted=error)".to_string(),
                 status_code: Some(500),
@@ -446,7 +474,7 @@ async fn play_chat_turn(
         SimTurn::ToolCalls { calls } => (None, calls),
         SimTurn::Mixed { text, calls } => (Some(text), calls),
         SimTurn::Error(err) => {
-            state.stats.record_error(err.status_code());
+            state.stats.record_failed(err.status_code());
             return Ok(sim_error_to_response(&err));
         }
     };
@@ -488,7 +516,7 @@ async fn play_chat_turn(
         .with_output_pacer(state.stream_pacer(&request.model, completion_tokens))
         .with_usage(usage)
         .with_on_complete(move || {
-            stats.record_request_end(request_start.elapsed(), prompt_tok, completion_tok);
+            stats.record_completed(request_start.elapsed(), prompt_tok, completion_tok);
         });
 
         let body = Body::from_stream(stream.into_stream().map(Ok::<_, std::io::Error>));
@@ -506,7 +534,7 @@ async fn play_chat_turn(
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
-        state.stats.record_request_end(
+        state.stats.record_completed(
             request_start.elapsed(),
             usage.prompt_tokens,
             usage.completion_tokens,
@@ -554,7 +582,7 @@ async fn handle_scenario_chat_completions(
 
     let cut_after_tokens = match retry.outcome(&resolution, attempt) {
         AttemptOutcome::Fail(err) => {
-            state.stats.record_error(err.error.status_code());
+            state.stats.record_failed(err.error.status_code());
             return trace_headers(step_error_response(&err));
         }
         AttemptOutcome::Respond { cut_after_tokens } => cut_after_tokens,
@@ -569,7 +597,7 @@ async fn handle_scenario_chat_completions(
         SimTurn::Mixed { text, calls } => (Some(text), calls),
         // `outcome` always fails error steps; keep a sane fallback.
         SimTurn::Error(err) => {
-            state.stats.record_error(err.status_code());
+            state.stats.record_failed(err.status_code());
             return trace_headers(sim_error_to_response(&err));
         }
     };
@@ -617,9 +645,9 @@ async fn handle_scenario_chat_completions(
                 .with_cut_after(cut_after_tokens)
                 .with_usage(usage)
                 .with_on_complete(move || {
-                    stats.record_request_end(request_start.elapsed(), prompt_tok, completion_tok);
+                    stats.record_completed(request_start.elapsed(), prompt_tok, completion_tok);
                 })
-                .with_on_cut(move || cut_stats.record_error(0));
+                .with_on_cut(move || cut_stats.record_failed(0));
 
         let response = Response::builder()
             .status(StatusCode::OK)
@@ -635,7 +663,7 @@ async fn handle_scenario_chat_completions(
     let tokens = text_tokens + reasoning_tokens;
     if let Some(limit) = cut_after_tokens {
         tokio::time::sleep(pacing.total(tokens.min(limit))).await;
-        state.stats.record_error(0);
+        state.stats.record_failed(0);
         // Headers go out, then the body aborts: the client sees a dropped
         // connection, as with a provider that dies mid-response.
         let body = Body::from_stream(futures_util::stream::once(async {
@@ -649,7 +677,7 @@ async fn handle_scenario_chat_completions(
         return trace_headers(response);
     }
     tokio::time::sleep(pacing.total(tokens)).await;
-    state.stats.record_request_end(
+    state.stats.record_completed(
         request_start.elapsed(),
         usage.prompt_tokens,
         usage.completion_tokens,
@@ -686,7 +714,7 @@ async fn handle_scripted_responses_api(
     let turn = match next {
         ScriptedResponse::Turn(t) => t,
         ScriptedResponse::Exhausted => {
-            state.stats.record_error(500);
+            state.stats.record_failed(500);
             return sim_error_to_responses_api_response(&SimError::Other {
                 message: "llmsim script exhausted (on_exhausted=error)".to_string(),
                 status_code: Some(500),
@@ -699,7 +727,7 @@ async fn handle_scripted_responses_api(
         SimTurn::ToolCalls { calls } => (None, calls),
         SimTurn::Mixed { text, calls } => (Some(text), calls),
         SimTurn::Error(err) => {
-            state.stats.record_error(err.status_code());
+            state.stats.record_failed(err.status_code());
             return sim_error_to_responses_api_response(&err);
         }
     };
@@ -768,7 +796,7 @@ async fn handle_scripted_responses_api(
         });
     }
 
-    state.stats.record_request_end(
+    state.stats.record_completed(
         request_start.elapsed(),
         usage.input_tokens,
         usage.output_tokens,
@@ -855,6 +883,8 @@ pub async fn get_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     struct Snapshot {
         #[serde(flatten)]
         base: crate::stats::StatsSnapshot,
+        main_loop_requests: u64,
+        auxiliary_requests: u64,
         shape_requests: u64,
         shape_activation_requests: u64,
         shape_tool_calls: u64,
@@ -868,6 +898,14 @@ pub async fn get_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         .rates(&state.config, base.model_requests.keys().cloned());
     Json(Snapshot {
         base,
+        main_loop_requests: state
+            .load_stats
+            .main_loop_requests
+            .load(std::sync::atomic::Ordering::Relaxed),
+        auxiliary_requests: state
+            .load_stats
+            .auxiliary_requests
+            .load(std::sync::atomic::Ordering::Relaxed),
         shape_requests: state
             .load_stats
             .shape_requests
@@ -1158,7 +1196,7 @@ pub async fn create_response(
     // Record request start in stats
     state
         .stats
-        .record_request_start(&request.model, request.stream, EndpointType::Responses);
+        .record_started(&request.model, request.stream, EndpointType::Responses);
 
     let seeded = state.config.errors.seed.is_some();
     if !seeded {
@@ -1173,7 +1211,7 @@ pub async fn create_response(
             .stored_responses
             .continue_input(&previous_id, &request.input)
         else {
-            state.stats.record_error(404);
+            state.stats.record_failed(404);
             return Ok((
                 StatusCode::NOT_FOUND,
                 Json(json!({"error": {
@@ -1210,7 +1248,7 @@ pub async fn create_response(
         input_estimate,
         request.max_output_tokens,
     ) {
-        state.stats.record_error(v_status(&v));
+        state.stats.record_failed(v_status(&v));
         return Ok(super::validation::openai_response(&v, "max_output_tokens"));
     }
 
@@ -1225,6 +1263,7 @@ pub async fn create_response(
         &messages,
         &tools,
         &request.model,
+        request.stream,
         request.max_output_tokens,
     ) {
         Ok(Some(step)) => {
@@ -1274,7 +1313,7 @@ pub async fn create_response(
             .usage(result.usage)
             .on_response_completed(state.stored_responses.on_completed(&request))
             .on_complete(move || {
-                stats.record_request_end(request_start.elapsed(), input_tok, output_tok);
+                stats.record_completed(request_start.elapsed(), input_tok, output_tok);
             });
 
         if result.reasoning_tokens > 0 {
@@ -1307,7 +1346,7 @@ pub async fn create_response(
         }
 
         // Record request completion
-        state.stats.record_request_end(
+        state.stats.record_completed(
             request_start.elapsed(),
             result.usage.input_tokens,
             result.usage.output_tokens,
@@ -1336,7 +1375,7 @@ fn responses_fault(state: &AppState, retry: Attempt) -> Option<Response> {
     tracing::warn!("Injecting error: {:?}", error);
     let status =
         StatusCode::from_u16(error.status_code()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    state.stats.record_error(error.status_code());
+    state.stats.record_failed(error.status_code());
     let detail = error.to_error_response().error;
     let body = ResponsesErrorResponse {
         error: crate::openai::ResponsesError::new(detail.error_type, detail.message),
@@ -1784,6 +1823,13 @@ fn is_reasoning_model(model: &str) -> bool {
 }
 
 /// Calculate simulated reasoning tokens for reasoning models (o-series and GPT-5)
+fn visible_output_budget(budget: usize, reasoning_tokens: usize) -> usize {
+    if reasoning_tokens == 0 {
+        return budget;
+    }
+    (budget * budget / (budget + reasoning_tokens)).max(1)
+}
+
 fn calculate_reasoning_tokens(
     model: &str,
     reasoning: &Option<ReasoningConfig>,

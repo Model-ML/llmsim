@@ -274,12 +274,11 @@ impl ScenarioChatStream {
             if let Some(u) = usage {
                 finish = finish.with_usage(u);
             }
-            yield Ok(format_sse(&finish));
-            yield Ok("data: [DONE]\n\n".to_string());
-
             if let Some(cb) = on_complete {
                 cb();
             }
+            yield Ok(format_sse(&finish));
+            yield Ok("data: [DONE]\n\n".to_string());
         })
     }
 }
@@ -376,11 +375,16 @@ pub(crate) fn profiled_frames<F: StepFrames>(
                 sleep(delay).await;
             }
         }
-        for f in frames.close() {
-            yield Ok(f);
+        let mut closing = frames.close().into_iter();
+        let terminal = closing.next_back();
+        for frame in closing {
+            yield Ok(frame);
         }
         if let Some(cb) = on_complete {
             cb();
+        }
+        if let Some(frame) = terminal {
+            yield Ok(frame);
         }
     })
 }

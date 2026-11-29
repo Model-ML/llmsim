@@ -354,14 +354,14 @@ async fn deliver<F: StepFrames>(
         let cut_stats = state.stats.clone();
         let inline_state = inline.then(|| state.clone());
         let on_complete: Callback = Box::new(move || {
-            stats.record_request_end(request_start.elapsed(), input_tokens, output_tokens);
+            stats.record_completed(request_start.elapsed(), input_tokens, output_tokens);
             if let (Some(state), Some(calls)) = (inline_state, shape_calls) {
                 state
                     .load_stats
                     .record_shape_output(calls, output_tokens as usize);
             }
         });
-        let on_cut: Callback = Box::new(move || cut_stats.record_error(0));
+        let on_cut: Callback = Box::new(move || cut_stats.record_failed(0));
         return sse(profiled_frames(
             frames,
             play.reasoning.as_deref(),
@@ -375,13 +375,13 @@ async fn deliver<F: StepFrames>(
     let tokens = play.text_tokens + play.reasoning_tokens;
     if let Some(limit) = play.cut {
         tokio::time::sleep(play.pacing.total(tokens.min(limit))).await;
-        state.stats.record_error(0);
+        state.stats.record_failed(0);
         return cut_body();
     }
     tokio::time::sleep(play.pacing.total(tokens)).await;
     state
         .stats
-        .record_request_end(request_start.elapsed(), input_tokens, output_tokens);
+        .record_completed(request_start.elapsed(), input_tokens, output_tokens);
     if let Some(calls) = shape_calls {
         state
             .load_stats
@@ -408,7 +408,7 @@ fn resolve(
     };
     resolved.map_err(|err| {
         tracing::warn!(error = %err, "Scenario resolution failed");
-        state.stats.record_error(err.status_code());
+        state.stats.record_failed(err.status_code());
         err.to_sim_error()
     })
 }
@@ -424,19 +424,45 @@ pub(super) fn resolve_http(
     messages: &[ConversationMessage],
     tools: &[ToolSpec],
     model: &str,
+    stream: bool,
     output_cap: Option<u32>,
 ) -> Result<Option<SelectedStep>, SimError> {
-    if let Some((resolution, substituted)) = crate::scenario::resolve_turn_shape(
-        messages,
-        tools,
-        &state.config.response.shape_tool_allowlist,
-        output_cap,
-        state.config.response.target_tokens,
-    )
-    .map_err(|error| {
-        state.stats.record_error(error.status_code());
-        error.to_sim_error()
-    })? {
+    let main_loop = stream
+        && state
+            .config
+            .response
+            .shape_main_loop_prompt
+            .as_deref()
+            .map_or_else(
+                || !tools.is_empty(),
+                |prompt| {
+                    messages.iter().any(|message| {
+                        message.role == MessageRole::System && message.text.contains(prompt)
+                    })
+                },
+            );
+    let counter = if main_loop {
+        &state.load_stats.main_loop_requests
+    } else {
+        &state.load_stats.auxiliary_requests
+    };
+    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let shape = if main_loop {
+        crate::scenario::resolve_turn_shape(
+            messages,
+            tools,
+            &state.config.response.shape_tool_allowlist,
+            output_cap,
+            state.config.response.target_tokens,
+        )
+        .map_err(|error| {
+            state.stats.record_failed(error.status_code());
+            error.to_sim_error()
+        })?
+    } else {
+        None
+    };
+    if let Some((resolution, substituted)) = shape {
         state
             .load_stats
             .shape_requests
@@ -487,7 +513,7 @@ pub(super) async fn responses(
         inline,
     ) {
         Err(err) => {
-            state.stats.record_error(err.error.status_code());
+            state.stats.record_failed(err.error.status_code());
             let r = with_retry(sim_error_to_responses_api_response(&err.error), &err);
             return trace(r, &resolution, attempt);
         }
@@ -575,7 +601,7 @@ pub(super) async fn anthropic(
         inline,
     ) {
         Err(err) => {
-            state.stats.record_error(err.error.status_code());
+            state.stats.record_failed(err.error.status_code());
             let r = with_retry(
                 super::anthropic_handlers::sim_error_to_anthropic_response(&err.error),
                 &err,
@@ -775,7 +801,7 @@ pub(super) async fn gemini(
         false,
     ) {
         Err(err) => {
-            state.stats.record_error(err.error.status_code());
+            state.stats.record_failed(err.error.status_code());
             let r = with_retry(
                 gemini_error(err.error.status_code(), err.error.message()),
                 &err,

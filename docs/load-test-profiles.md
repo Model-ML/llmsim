@@ -33,8 +33,16 @@ names. An empty list permits all offered functions. When no eligible tools
 are available, the tool step answers in text using `[response].target_tokens`
 and increments `shape_tool_substitutions` in `GET /llmsim/stats`.
 
-The inline marker takes precedence over named scenarios and scripts on these
-three HTTP endpoints. Use [named scenarios](scenarios.md) for per-step stalls,
+Streaming requests with function tools can play inline markers. Set
+`[response].shape_main_loop_prompt` to a distinctive fragment of the agent
+system instructions to identify main-loop streams, including streams without
+tools. Auxiliary requests may carry the same user message and use ordinary
+generation. `GET /llmsim/stats` reports `main_loop_requests` and
+`auxiliary_requests` for generation requests classified by this rule.
+`shape_requests` counts the main-loop requests that resolved an inline step.
+The server releases active generation requests when the client disconnects.
+
+Inline playback takes precedence over named scenarios and scripts. Use [named scenarios](scenarios.md) for per-step stalls,
 stream cuts, and scripted failures. With the Responses API, send the full
 history with `store: false` for round-robin tests. Continuation by
 `previous_response_id` requires the replica that stored the parent.
@@ -52,8 +60,10 @@ match use the existing `[latency]` settings or built-in model timings and
 Set `[latency].prefill_us_per_token` to add prompt-size-dependent prefill.
 
 The output-length distribution applies to the ordinary length-based
-generators. Inline shapes, named scenarios, scripts, fixed or echo text,
-structured output, and tool calls choose their own output length. Named
+generators. OpenAI reasoning uses part of the profiled output budget.
+Responses preserves schema-generated JSON and uses the remaining budget for
+reasoning when enabled. Inline shapes, named scenarios, scripts, fixed or
+echo text, and forced tool calls set their own response length. Named
 scenarios can also override pacing.
 
 For each observed model with a profile, `GET /llmsim/stats` reports

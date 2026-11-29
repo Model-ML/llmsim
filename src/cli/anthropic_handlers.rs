@@ -67,7 +67,7 @@ pub async fn create_message(
 
     state
         .stats
-        .record_request_start(&request.model, request.stream, EndpointType::Messages);
+        .record_started(&request.model, request.stream, EndpointType::Messages);
 
     // Error injection (Anthropic error wire shape).
     let (messages, tools) = scenario_handlers::anthropic_conversation(&request);
@@ -78,7 +78,7 @@ pub async fn create_message(
     if let Some(error) = retry.injected_error(&state.config) {
         tracing::warn!("Injecting error: {:?}", error);
         let status_code = error.status_code();
-        state.stats.record_error(status_code);
+        state.stats.record_failed(status_code);
 
         let message = error.to_error_response().error.message;
         let mut response = anthropic_error(status_code, message);
@@ -98,7 +98,7 @@ pub async fn create_message(
         request.thinking.as_ref(),
         request.output_config.as_ref(),
     ) {
-        state.stats.record_error(400);
+        state.stats.record_failed(400);
         return anthropic_error(400, message);
     }
 
@@ -117,7 +117,7 @@ pub async fn create_message(
         Some(request.max_tokens),
     ) {
         let (status, message) = super::validation::anthropic_parts(&v);
-        state.stats.record_error(status);
+        state.stats.record_failed(status);
         return anthropic_error(status, message);
     }
 
@@ -126,6 +126,7 @@ pub async fn create_message(
         &messages,
         &tools,
         &request.model,
+        request.stream,
         Some(request.max_tokens),
     ) {
         Ok(Some(step)) => {
@@ -179,11 +180,11 @@ pub async fn create_message(
                 String::new()
             }
             ScriptedResponse::Turn(SimTurn::Error(err)) => {
-                state.stats.record_error(err.status_code());
+                state.stats.record_failed(err.status_code());
                 return sim_error_to_anthropic_response(&err);
             }
             ScriptedResponse::Exhausted => {
-                state.stats.record_error(500);
+                state.stats.record_failed(500);
                 return sim_error_to_anthropic_response(&SimError::Other {
                     message: "llmsim script exhausted (on_exhausted=error)".to_string(),
                     status_code: Some(500),
@@ -260,7 +261,7 @@ pub async fn create_message(
         }
         let stream = builder
             .on_complete(move || {
-                stats.record_request_end(request_start.elapsed(), input_tok, output_tok);
+                stats.record_completed(request_start.elapsed(), input_tok, output_tok);
             })
             .build()
             .with_output_pacer(state.stream_pacer(&request.model, text_tokens + tool_tokens));
@@ -280,7 +281,7 @@ pub async fn create_message(
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
-        state.stats.record_request_end(
+        state.stats.record_completed(
             request_start.elapsed(),
             input_tokens as u32,
             usage.output_tokens,
@@ -356,7 +357,7 @@ async fn handle_scripted_message(
     let turn = match script.next_turn() {
         ScriptedResponse::Turn(t) => t,
         ScriptedResponse::Exhausted => {
-            state.stats.record_error(500);
+            state.stats.record_failed(500);
             return sim_error_to_anthropic_response(&SimError::Other {
                 message: "llmsim script exhausted (on_exhausted=error)".to_string(),
                 status_code: Some(500),
@@ -369,7 +370,7 @@ async fn handle_scripted_message(
         SimTurn::ToolCalls { calls } => (None, calls),
         SimTurn::Mixed { text, calls } => (Some(text), calls),
         SimTurn::Error(err) => {
-            state.stats.record_error(err.status_code());
+            state.stats.record_failed(err.status_code());
             return sim_error_to_anthropic_response(&err);
         }
     };
@@ -408,7 +409,7 @@ async fn handle_scripted_message(
     }
 
     let (usage, _) = message_usage(&state, &request, input_tokens, output_tokens);
-    state.stats.record_request_end(
+    state.stats.record_completed(
         request_start.elapsed(),
         input_tokens as u32,
         usage.output_tokens,
@@ -532,7 +533,10 @@ fn generate_content(state: &AppState, request: &MessagesRequest) -> String {
         seed: None,
         reasoning_effort: None,
     };
-    state.config.generate_text(&chat_request, true)
+    state
+        .config
+        .generate_text(&chat_request, true, |budget| budget)
+        .0
 }
 
 /// Token count for a flattened prompt, tool schemas and framing overhead.

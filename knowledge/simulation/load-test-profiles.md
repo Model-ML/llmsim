@@ -23,7 +23,10 @@ attempt-keyed faults let a retry move between replicas.
 grammar is `(tN,)*oN`, where each positive `tN` is a tool-call round and the
 positive `oN` is the final output length. Count replayed assistant rounds
 with tool calls, including parallel calls as one round. Keep this resolution
-independent of request order and server state.
+independent of request order and server state. Play inline steps on streaming
+main-loop requests. Classify those streams by offered functions or, when
+configured, by a fragment of the system instructions. Count main-loop and
+auxiliary generation requests separately.
 
 **R2**. Hash the marker payload and seed into the session identity. Pick and
 reuse only offered functions permitted by the optional allowlist. Produce
@@ -44,7 +47,8 @@ continuation retains its server-local history dependency.
 
 **R5**. Provide an opt-in byte estimate for input accounting and keep the
 tokenizer as the default. Usage includes available cache read and write
-fields and accounts for the completed output.
+fields and accounts for the completed output. Track active HTTP generation
+through the handler and body lifetime so a disconnect releases the request.
 
 See the [operator guide](../../docs/load-test-profiles.md) for configuration,
 marker limits, and the metrics contract.

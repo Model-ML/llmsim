@@ -5,6 +5,7 @@ use axum::{
     http::{HeaderMap, Request, StatusCode},
     Router,
 };
+use futures_util::StreamExt;
 use llmsim::{
     cli::{build_router, build_state, Config},
     count_tokens_default,
@@ -12,7 +13,11 @@ use llmsim::{
     stats::new_shared_stats,
 };
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::{
+    future::Future,
+    sync::Arc,
+    task::{Context, Waker},
+};
 use tower::ServiceExt;
 
 const RESPONSES: &str = "/openai/v1/responses";
@@ -344,20 +349,30 @@ async fn seeded_named_scenarios_take_retry_number_from_the_header() {
 #[tokio::test]
 async fn chat_shape_respects_first_user_and_reports_tool_substitutions() {
     let server = router(config(
-        "[response]\nshape_tool_allowlist = [\"other\"]\ntarget_tokens = 12",
+        "[response]\nshape_tool_allowlist = [\"other\"]\nshape_main_loop_prompt = \"Agent instructions\"\ntarget_tokens = 12",
     ));
     let chat_tool =
         json!({"type": "function", "function": {"name": "lookup", "parameters": schema()}});
     for tools in [json!([]), json!([chat_tool])] {
-        let req = json!({"model": "gpt-4o", "messages": [{"role": "user", "content": MARKED}], "tools": tools});
+        let req = json!({
+            "model": "gpt-4o", "stream": true, "stream_options": {"include_usage": true},
+            "messages": [
+                {"role": "system", "content": "Agent instructions"},
+                {"role": "user", "content": MARKED}
+            ], "tools": tools
+        });
         let (_, body) = post(&server, CHAT, 0, &req).await;
-        let response: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(response["choices"][0]["finish_reason"], "stop");
-        assert_eq!(response["usage"]["completion_tokens"], 12);
+        let items = events(&body);
+        assert!(items
+            .iter()
+            .any(|item| item["choices"][0]["finish_reason"] == "stop"));
+        assert_eq!(items.last().unwrap()["usage"]["completion_tokens"], 12);
     }
     let req = json!({
         "model": "gpt-4o",
+        "stream": true,
         "messages": [
+            {"role": "system", "content": "Agent instructions"},
             {"role": "user", "content": "Ordinary request"},
             {"role": "user", "content": MARKED}
         ]
@@ -534,4 +549,118 @@ async fn named_replay_loads_deferred_toolkit_without_consuming_scripted_round() 
     assert_eq!(stats["shape_requests"], 2);
     assert_eq!(stats["shape_activation_requests"], 1);
     assert_eq!(stats["shape_tool_substitutions"], 0);
+}
+
+#[tokio::test]
+async fn marked_auxiliary_requests_use_their_model_profile() {
+    let server = router(config(
+        r#"
+[response]
+shape_main_loop_prompt = "You are a Model ML AI agent."
+[model_profiles."gpt-6-luna"]
+ttft_ms = 0
+tokens_per_second = 1000000
+output_tokens = 92
+"#,
+    ));
+    for (stream, instructions) in [
+        (false, "You are a Model ML AI agent."),
+        (true, "Summarize the conversation"),
+    ] {
+        let req = json!({
+            "model": "gpt-6-luna", "stream": stream, "instructions": instructions,
+            "input": [{"role": "user", "content": MARKED}], "store": false,
+            "tools": [{"type": "function", "name": "submit_summary"}]
+        });
+        let (headers, wire) = post(&server, RESPONSES, 0, &req).await;
+        assert!(!headers.contains_key("x-llmsim-step"));
+        let result = if stream {
+            completed(&events(&wire)).clone()
+        } else {
+            serde_json::from_str(&wire).unwrap()
+        };
+        assert_eq!(result["usage"]["output_tokens"], 92);
+    }
+    let structured = json!({
+        "model": "gpt-6-luna", "input": MARKED, "store": false,
+        "max_output_tokens": 50,
+        "text": {"format": {"type": "json_schema", "name": "summary", "schema": schema()}}
+    });
+    let (headers, wire) = post(&server, RESPONSES, 0, &structured).await;
+    assert!(!headers.contains_key("x-llmsim-step"));
+    let result: Value = serde_json::from_str(&wire).unwrap();
+    let output: Value = serde_json::from_str(result["output_text"].as_str().unwrap()).unwrap();
+    assert_eq!(output["key"], "record");
+    assert_eq!(result["usage"]["output_tokens"], 50);
+    let req = json!({
+        "model": "gpt-6-luna", "stream": true, "store": false,
+        "input": [
+            {"role": "developer", "content": "You are a Model ML AI agent."},
+            {"role": "user", "content": "[[llmsim:s=v2,o24 seed=9]]"}
+        ]
+    });
+    let (headers, _) = post(&server, RESPONSES, 0, &req).await;
+    assert_eq!(headers["x-llmsim-step"], "0");
+    let (_, _, stats) = request(&server, "/llmsim/stats", 0, None).await;
+    let stats: Value = serde_json::from_str(&stats).unwrap();
+    assert_eq!(stats["main_loop_requests"], 1);
+    assert_eq!(stats["auxiliary_requests"], 3);
+    assert_eq!(stats["shape_requests"], 1);
+    assert_eq!(stats["shape_tool_substitutions"], 0);
+    assert_eq!(stats["active_requests"], 0);
+}
+
+#[tokio::test]
+async fn dropping_an_unfinished_response_releases_its_active_request() {
+    let stats = new_shared_stats();
+    let server = build_router(Arc::new(build_state(config(""), stats.clone()).unwrap()));
+    let req = responses_request(&[json!({"role": "user", "content": MARKED})]);
+    let response = server
+        .oneshot(
+            Request::post(RESPONSES)
+                .header("content-type", "application/json")
+                .body(Body::from(req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut body = response.into_body().into_data_stream();
+    assert!(body.next().await.unwrap().is_ok());
+    assert_eq!(stats.snapshot().active_requests, 1);
+    drop(body);
+    let snapshot = stats.snapshot();
+    assert_eq!(snapshot.active_requests, 0);
+    assert_eq!(snapshot.completion_tokens, 0);
+    assert_eq!(snapshot.total_errors, 0);
+}
+
+#[tokio::test]
+async fn cancelling_a_non_streaming_request_releases_its_active_request() {
+    let config = config(
+        r#"
+[model_profiles."gpt-6-luna"]
+ttft_ms = 60000
+tokens_per_second = 108
+output_tokens = 92
+"#,
+    );
+    let stats = new_shared_stats();
+    let server = build_router(Arc::new(build_state(config, stats.clone()).unwrap()));
+    let req = json!({"model": "gpt-6-luna", "input": MARKED, "store": false});
+    let mut response = Box::pin(
+        server.oneshot(
+            Request::post(RESPONSES)
+                .header("content-type", "application/json")
+                .body(Body::from(req.to_string()))
+                .unwrap(),
+        ),
+    );
+    assert!(response
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+        .is_pending());
+    assert_eq!(stats.snapshot().active_requests, 1);
+    drop(response);
+    assert_eq!(stats.snapshot().active_requests, 0);
+    assert_eq!(stats.snapshot().completion_tokens, 0);
 }

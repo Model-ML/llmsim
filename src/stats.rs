@@ -161,8 +161,12 @@ impl Stats {
 
     /// Record the start of a new request
     pub fn record_request_start(&self, model: &str, is_streaming: bool, endpoint: EndpointType) {
-        self.total_requests.fetch_add(1, ORDERING);
         self.active_requests.fetch_add(1, ORDERING);
+        self.record_started(model, is_streaming, endpoint);
+    }
+
+    pub(crate) fn record_started(&self, model: &str, is_streaming: bool, endpoint: EndpointType) {
+        self.total_requests.fetch_add(1, ORDERING);
 
         if is_streaming {
             self.streaming_requests.fetch_add(1, ORDERING);
@@ -257,6 +261,15 @@ impl Stats {
         completion_tokens: u32,
     ) {
         self.active_requests.fetch_sub(1, ORDERING);
+        self.record_completed(latency, prompt_tokens, completion_tokens);
+    }
+
+    pub(crate) fn record_completed(
+        &self,
+        latency: Duration,
+        prompt_tokens: u32,
+        completion_tokens: u32,
+    ) {
         self.completed_requests.fetch_add(1, ORDERING);
 
         // Update token counts
@@ -299,8 +312,12 @@ impl Stats {
 
     /// Record an error response
     pub fn record_error(&self, status_code: u16) {
-        self.total_errors.fetch_add(1, ORDERING);
         self.active_requests.fetch_sub(1, ORDERING);
+        self.record_failed(status_code);
+    }
+
+    pub(crate) fn record_failed(&self, status_code: u16) {
+        self.total_errors.fetch_add(1, ORDERING);
 
         match status_code {
             429 => {

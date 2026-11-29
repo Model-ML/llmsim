@@ -85,34 +85,40 @@ impl Config {
         .with_prefill_us_per_token(self.latency.prefill_us_per_token.unwrap_or(0))
     }
 
+    pub(super) fn output_budget(&self, model: &str, cap: Option<u32>) -> Option<usize> {
+        Some(
+            self.model_profile(model)?
+                .output_tokens
+                .sample_random()
+                .clamp(1, 32_768)
+                .min(cap.unwrap_or(32_768) as u64) as usize,
+        )
+    }
+
     pub(super) fn generate_text(
         &self,
         request: &crate::openai::ChatCompletionRequest,
         use_profile: bool,
-    ) -> String {
+        visible_budget: impl FnOnce(usize) -> usize,
+    ) -> (String, Option<usize>) {
         let name = &self.response.generator;
-        let profile = use_profile
-            .then(|| self.model_profile(&request.model))
-            .flatten();
-        if let Some(profile) = profile {
-            // Fixed and echo modes have explicit content. Length-based generators
-            // oversample their word target so it can be capped in model tokens.
-            let generator = name.to_ascii_lowercase();
-            if generator != "echo" && !generator.starts_with("fixed:") {
-                let cap = request
-                    .max_completion_tokens
-                    .or(request.max_tokens)
-                    .unwrap_or(32_768) as u64;
-                let tokens = profile
-                    .output_tokens
-                    .sample_random()
-                    .clamp(1, 32_768)
-                    .min(cap) as usize;
+        let generator = name.to_ascii_lowercase();
+        if use_profile && generator != "echo" && !generator.starts_with("fixed:") {
+            let cap = request.max_completion_tokens.or(request.max_tokens);
+            if let Some(budget) = self.output_budget(&request.model, cap) {
+                // Length-based generators oversample their word target for token truncation.
+                let tokens = visible_budget(budget);
                 let text = crate::create_generator(name, tokens * 2).generate(request);
-                return crate::tokens::truncate_output_tokens(text, tokens);
+                return (
+                    crate::tokens::truncate_output_tokens(text, tokens),
+                    Some(budget),
+                );
             }
         }
-        crate::create_generator(name, self.response.target_tokens).generate(request)
+        (
+            crate::create_generator(name, self.response.target_tokens).generate(request),
+            None,
+        )
     }
 
     pub(super) fn response_delay(
@@ -262,7 +268,7 @@ impl Attempt {
             super::limits::Provider::Anthropic => (529, "overloaded_error"),
             _ => (503, "service_unavailable"),
         };
-        state.stats.record_error(status);
+        state.stats.record_failed(status);
         Some(super::limits::with_retry_after(
             provider.error(status, kind, "Overloaded"),
             Duration::from_millis(state.config.errors.overload_burst_ms),
@@ -272,6 +278,8 @@ impl Attempt {
 
 #[derive(Default)]
 pub(super) struct LoadStats {
+    pub(super) main_loop_requests: AtomicU64,
+    pub(super) auxiliary_requests: AtomicU64,
     pub(super) shape_requests: AtomicU64,
     pub(super) shape_activation_requests: AtomicU64,
     pub(super) shape_tool_calls: AtomicU64,

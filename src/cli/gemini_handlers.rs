@@ -412,10 +412,14 @@ pub async fn model_action(
     };
     let model = model.to_string();
     match action {
-        "generateContent" => generate(state, model, body, None).await,
-        "streamGenerateContent" => {
-            let sse = query.get("alt").map(String::as_str) == Some("sse");
-            generate(state, model, body, Some(sse)).await
+        "generateContent" | "streamGenerateContent" => {
+            let stream = (action == "streamGenerateContent")
+                .then(|| query.get("alt").map(String::as_str) == Some("sse"));
+            super::activity::track_response(
+                &state.stats,
+                generate(state.clone(), model, body, stream),
+            )
+            .await
         }
         "countTokens" => count_tokens(&model, &body),
         "embedContent" => embed_content(&state, &model, &body),
@@ -433,9 +437,9 @@ async fn generate(
     let start = Instant::now();
     state
         .stats
-        .record_request_start(&model, stream.is_some(), EndpointType::Gemini);
+        .record_started(&model, stream.is_some(), EndpointType::Gemini);
     let fail = |status: u16, message: String| {
-        state.stats.record_error(status);
+        state.stats.record_failed(status);
         gemini_error(status, message)
     };
 
@@ -451,7 +455,7 @@ async fn generate(
         && state.config.validation.strict_models
         && !model.starts_with(crate::scenario::MODEL_PREFIX)
     {
-        state.stats.record_error(404);
+        state.stats.record_failed(404);
         return not_found(&model, "generateContent");
     }
     let req = match parse(&body) {
@@ -620,7 +624,7 @@ async fn generate(
         let total = chunks.iter().map(|(d, _)| *d).sum::<Duration>();
         tokio::spawn(async move {
             tokio::time::sleep(total).await;
-            stats.record_request_end(start.elapsed(), input, total_out);
+            stats.record_completed(start.elapsed(), input, total_out);
         });
         return stream_body(chunks, sse);
     }
@@ -641,7 +645,7 @@ async fn generate(
     parts.extend(call_part);
     state
         .stats
-        .record_request_end(start.elapsed(), input, total_out);
+        .record_completed(start.elapsed(), input, total_out);
     Json(chunk(&model, &id, parts, Some(finish), Some(usage))).into_response()
 }
 

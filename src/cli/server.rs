@@ -41,6 +41,16 @@ pub enum ServerError {
 /// Build the application state for `config`, loading the script and
 /// scenario files it names.
 pub fn build_state(config: Config, stats: SharedStats) -> Result<AppState, ConfigError> {
+    if config
+        .response
+        .shape_main_loop_prompt
+        .as_deref()
+        .is_some_and(|prompt| prompt.trim().is_empty())
+    {
+        return Err(ConfigError::Validation(
+            "response.shape_main_loop_prompt must not be blank".to_string(),
+        ));
+    }
     for (pattern, profile) in &config.model_profiles {
         profile.validate(pattern)?;
     }
