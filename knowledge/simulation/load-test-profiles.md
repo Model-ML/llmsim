@@ -28,7 +28,11 @@ main-loop requests. Classify those streams by offered functions or, when
 configured, by a fragment of the system instructions. Count main-loop and
 auxiliary generation requests separately. Allow an explicit auxiliary
 control-message match for side calls sharing the same system instructions.
-For day-profile v2 markers, choose the latest marked user message.
+Break down auxiliary request counts by model and recognized purpose using
+bounded labels without retaining prompt content.
+For day-profile v2 markers, choose the latest user message with a complete
+marker, ignoring unclosed marker fragments in history excerpts. Reject a
+selected marker with invalid syntax or counts.
 
 **R2**. Hash the marker payload and seed into the session identity. Pick and
 reuse only offered functions permitted by the optional allowlist. Produce

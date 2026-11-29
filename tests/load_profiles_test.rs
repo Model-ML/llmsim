@@ -573,6 +573,41 @@ async fn replay_uses_the_complete_marker_after_a_truncated_quote() {
 }
 
 #[tokio::test]
+async fn replay_skips_truncated_marker_quotes_in_later_messages() {
+    let server = router(config(""));
+    let input = [
+        json!({"role": "user", "content": "[[llmsim:s=v2,o24 seed=9]]"}),
+        json!({"role": "user", "content": "History excerpt: [[llmsim:s=v2,te1@3..."}),
+    ];
+    let (headers, wire) = post(&server, RESPONSES, 0, &responses_request(&input)).await;
+    assert_eq!(headers["x-llmsim-step"], "0");
+    assert_eq!(completed(&events(&wire))["usage"]["output_tokens"], 24);
+
+    let req = responses_request(&input[1..]);
+    let (headers, _) = post(&server, RESPONSES, 0, &req).await;
+    assert!(!headers.contains_key("x-llmsim-step"));
+}
+
+#[tokio::test]
+async fn replay_still_rejects_closed_markers_outside_parser_limits() {
+    let server = router(config(""));
+    for marker in [
+        "[[llmsim:s=v2,te128+tw1@10,o1 seed=42]]".to_string(),
+        "[[llmsim:s=v2,te1@32769,o1 seed=42]]".to_string(),
+        "[[llmsim:s=v2,o32769 seed=42]]".to_string(),
+        "[[llmsim:s=v2,o1 seed=9223372036854775808]]".to_string(),
+        format!("[[llmsim:s=v2,{}o1 seed=42]]", "te1@10,".repeat(129)),
+    ] {
+        let req = responses_request(&[
+            json!({"role": "user", "content": "[[llmsim:s=v2,o24 seed=9]]"}),
+            json!({"role": "user", "content": marker}),
+        ]);
+        let (status, _, _) = request(&server, RESPONSES, 0, Some(&req)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{marker}");
+    }
+}
+
+#[tokio::test]
 async fn a_compaction_side_call_can_share_agent_instructions_and_history() {
     let server = router(config(
         r#"
@@ -589,9 +624,65 @@ shape_auxiliary_user_prompt = "Your answer has been sent and your context has pa
     let (headers, _) = post(&server, RESPONSES, 0, &req).await;
     assert!(!headers.contains_key("x-llmsim-step"));
     let (_, _, stats) = request(&server, "/llmsim/stats", 0, None).await;
+    let stats: Value = serde_json::from_str(&stats).unwrap();
+    assert_eq!(stats["auxiliary_requests"], 1);
     assert_eq!(
-        serde_json::from_str::<Value>(&stats).unwrap()["auxiliary_requests"],
-        1
+        stats["auxiliary_requests_by_model_and_purpose"],
+        json!({"gpt-5": {"side_call": 1}})
+    );
+}
+
+#[tokio::test]
+async fn counts_auxiliary_purposes_by_model_from_responses() {
+    let server = router(config(""));
+    for (model, name, event) in [
+        ("gpt-6-luna", "_AutoRouterOutput", MARKED),
+        (
+            "gpt-6-luna",
+            "CommentatorOutput",
+            "Conversation so far:\n(none)",
+        ),
+        (
+            "gpt-6-luna",
+            "CommentatorOutput",
+            r#"{"inflight_tools":[],"completed_tools":[]}"#,
+        ),
+        (
+            "gpt-6-luna",
+            "CommentatorOutput",
+            r#"{"event":"final","last_line":"Checking tools"}"#,
+        ),
+        ("gpt-6-luna", "CommentatorOutput", "unrecognized event"),
+        ("gpt-6-luna", "ResultSummary", "Summarize one tool result"),
+        ("gpt-6-luna", "TitleResponse", "Give this chat a title"),
+        ("gpt-6-luna", "UnknownSchema", "Other auxiliary request"),
+        ("gpt-5", "ResultSummary", "Summarize another tool result"),
+    ] {
+        let req = json!({
+            "model": model, "store": false,
+            "input": [{"role": "user", "content": event}],
+            "text": {"format": {"type": "json_schema", "name": name, "schema": schema()}}
+        });
+        post(&server, RESPONSES, 0, &req).await;
+    }
+    let (_, _, stats) = request(&server, "/llmsim/stats", 0, None).await;
+    let stats: Value = serde_json::from_str(&stats).unwrap();
+    assert_eq!(stats["auxiliary_requests"], 9);
+    assert_eq!(
+        stats["auxiliary_requests_by_model_and_purpose"],
+        json!({
+            "gpt-6-luna": {
+                "agent_v2.auto_mode": 1,
+                "commentator.initial": 1,
+                "commentator.periodic": 1,
+                "commentator.final": 1,
+                "commentator.unknown": 1,
+                "tool_output_summary": 1,
+                "thread-rename": 1,
+                "other": 1,
+            },
+            "gpt-5": {"tool_output_summary": 1},
+        })
     );
 }
 

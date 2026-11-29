@@ -449,6 +449,44 @@ pub(super) struct SelectedStep {
     pub(super) substituted: bool,
 }
 
+fn auxiliary_purpose(side_call: bool, schema: Option<&str>, user_text: &str) -> &'static str {
+    if side_call {
+        return "side_call";
+    }
+    match schema {
+        Some("_AutoRouterOutput") => "agent_v2.auto_mode",
+        Some("ResultSummary") => "tool_output_summary",
+        Some("TitleResponse") => "thread-rename",
+        Some("CommentatorOutput") => commentator_purpose(user_text),
+        _ => "other",
+    }
+}
+
+fn commentator_purpose(user_text: &str) -> &'static str {
+    if user_text.starts_with("Conversation so far:\n") {
+        return "commentator.initial";
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Event<'a> {
+        event: Option<&'a str>,
+        inflight_tools: Option<serde::de::IgnoredAny>,
+        completed_tools: Option<serde::de::IgnoredAny>,
+    }
+    match serde_json::from_str(user_text) {
+        Ok(Event {
+            event: Some("final"),
+            ..
+        }) => "commentator.final",
+        Ok(Event {
+            inflight_tools: Some(_),
+            completed_tools: Some(_),
+            ..
+        }) => "commentator.periodic",
+        _ => "commentator.unknown",
+    }
+}
+
 pub(super) fn resolve_http(
     state: &AppState,
     messages: &[ConversationMessage],
@@ -456,19 +494,19 @@ pub(super) fn resolve_http(
     model: &str,
     stream: bool,
     output_cap: Option<u32>,
+    schema: Option<&str>,
 ) -> Result<Option<SelectedStep>, SimError> {
+    let user_text = messages
+        .iter()
+        .rev()
+        .find(|m| m.role == MessageRole::User)
+        .map_or("", |m| m.text.as_str());
     let side_call = state
         .config
         .response
         .shape_auxiliary_user_prompt
         .as_deref()
-        .is_some_and(|prompt| {
-            messages
-                .iter()
-                .rev()
-                .find(|m| m.role == MessageRole::User)
-                .is_some_and(|m| m.text.contains(prompt))
-        });
+        .is_some_and(|prompt| user_text.contains(prompt));
     let main_loop = stream
         && !side_call
         && state
@@ -484,12 +522,16 @@ pub(super) fn resolve_http(
                     })
                 },
             );
-    let counter = if main_loop {
-        &state.load_stats.main_loop_requests
+    if main_loop {
+        state
+            .load_stats
+            .main_loop_requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     } else {
-        &state.load_stats.auxiliary_requests
-    };
-    counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        state
+            .load_stats
+            .record_auxiliary(model, auxiliary_purpose(side_call, schema, user_text));
+    }
     let shape = if main_loop {
         crate::scenario::resolve_turn_shape(
             messages,

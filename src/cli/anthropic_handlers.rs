@@ -132,6 +132,7 @@ pub async fn create_message(
         &request.model,
         request.stream,
         Some(request.max_tokens),
+        None,
     ) {
         Ok(Some(step)) => {
             return scenario_handlers::anthropic(

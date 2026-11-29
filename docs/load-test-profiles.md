@@ -39,11 +39,19 @@ system instructions to identify main-loop streams, including streams without
 tools. Auxiliary requests may carry the same user message and use ordinary
 generation. If an auxiliary stream shares the agent system instructions,
 set `[response].shape_auxiliary_user_prompt` to distinctive text in its
-final user message. Day-profile v2 markers use the latest marked user
-message and read function declarations from Responses `additional_tools`
+final user message. Day-profile v2 markers use the latest user message
+containing a complete marker. An unclosed marker in a history excerpt is
+ignored. A closed marker with invalid syntax or counts is rejected.
+Day-profile playback reads function declarations from Responses `additional_tools`
 developer history, including declarations after toolkit activation.
 `shape_tool_calls_by_name` counts emitted tools on completed inline streams. `GET /llmsim/stats` reports `main_loop_requests` and
 `auxiliary_requests` for generation requests classified by this rule.
+`auxiliary_requests_by_model_and_purpose` breaks down the same auxiliary
+total. Responses requests with the Model ML router, commentator, result
+summary and title schemas use their call names. A configured auxiliary
+control-message match uses `side_call`. Other requests use `other`, and
+models beyond the counter's name and cardinality limits use `_other`.
+The counters retain no prompts. Embeddings have their own request counter.
 `shape_requests` counts the main-loop requests that resolved an inline step.
 The server releases active generation requests when the client disconnects.
 

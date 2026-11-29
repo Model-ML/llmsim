@@ -311,6 +311,7 @@ pub async fn chat_completions(
         &request.model,
         request.stream,
         max_tokens,
+        None,
     ) {
         Ok(Some(step)) => {
             return Ok(handle_scenario_chat_completions(
@@ -885,6 +886,7 @@ pub async fn get_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         base: crate::stats::StatsSnapshot,
         main_loop_requests: u64,
         auxiliary_requests: u64,
+        auxiliary_requests_by_model_and_purpose: super::load_profile::AuxiliaryCounts,
         shape_requests: u64,
         shape_activation_requests: u64,
         shape_tool_calls: u64,
@@ -897,16 +899,18 @@ pub async fn get_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     let model_output_rates = state
         .load_stats
         .rates(&state.config, base.model_requests.keys().cloned());
+    let auxiliary_counts = state.load_stats.auxiliary_counts();
     Json(Snapshot {
         base,
         main_loop_requests: state
             .load_stats
             .main_loop_requests
             .load(std::sync::atomic::Ordering::Relaxed),
-        auxiliary_requests: state
-            .load_stats
-            .auxiliary_requests
-            .load(std::sync::atomic::Ordering::Relaxed),
+        auxiliary_requests: auxiliary_counts
+            .values()
+            .flat_map(|counts| counts.values())
+            .sum(),
+        auxiliary_requests_by_model_and_purpose: auxiliary_counts,
         shape_requests: state
             .load_stats
             .shape_requests
@@ -1267,6 +1271,7 @@ pub async fn create_response(
         &request.model,
         request.stream,
         request.max_output_tokens,
+        super::load_profile::response_schema_name(request.text.as_ref()),
     ) {
         Ok(Some(step)) => {
             return Ok(

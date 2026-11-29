@@ -2,6 +2,12 @@
 
 ## 2026-11-29
 
+* **Auxiliary request counts.** [Load profiles](simulation/load-test-profiles.md)
+  report auxiliary generation requests by model and recognized purpose.
+
+* **Day-profile replay.** [Load profiles](simulation/load-test-profiles.md)
+  ignore unclosed marker excerpts across user messages.
+
 * **Agent replay.** [Load profiles](simulation/load-test-profiles.md) resolve tools
   declared in Responses history, recognize auxiliary control messages, and
   support schema-specific response delays.

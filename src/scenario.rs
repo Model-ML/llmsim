@@ -870,21 +870,42 @@ pub(crate) fn resolve_turn_shape(
     output_cap: Option<u32>,
     fallback_tokens: usize,
 ) -> Result<Option<(Resolution, bool)>, ResolveError> {
-    let Some(user) = messages
+    let named = messages
         .iter()
-        .rposition(|m| m.role == MessageRole::User && m.text.contains("[[llmsim:s=v2,"))
-        .or_else(|| messages.iter().position(|m| m.role == MessageRole::User))
-    else {
-        return Ok(None);
+        .enumerate()
+        .rev()
+        .filter(|(_, message)| message.role == MessageRole::User)
+        .find_map(|(index, message)| {
+            named_turn_shape_payloads(&message.text)
+                .last()
+                .map(|payload| (index, payload))
+        });
+    let (user, payload) = if let Some(named) = named {
+        named
+    } else {
+        let Some((index, message)) = messages
+            .iter()
+            .enumerate()
+            .find(|(_, message)| message.role == MessageRole::User)
+        else {
+            return Ok(None);
+        };
+        let Some((_, tail)) = message.text.split_once(TURN_SHAPE_PREFIX) else {
+            return Ok(None);
+        };
+        if tail.starts_with(NAMED_TURN_SHAPE_VERSION) {
+            return Ok(None);
+        }
+        (
+            index,
+            delimited_turn_shape_payload(tail).ok_or(ResolveError::InvalidTurnShape)?,
+        )
     };
-    let text = &messages[user].text;
-    if !text.contains("[[llmsim:s=") {
-        return Ok(None);
-    }
-    let (payload, seed) = turn_shape_payload(text).ok_or(ResolveError::InvalidTurnShape)?;
-    let shape = payload.split_once(" seed=").unwrap().0;
-    let named = shape.starts_with("v2,");
-    let shape = shape.strip_prefix("v2,").unwrap_or(shape);
+    let (shape, seed) = split_turn_shape_payload(payload).ok_or(ResolveError::InvalidTurnShape)?;
+    let named = shape.starts_with(NAMED_TURN_SHAPE_VERSION);
+    let shape = shape
+        .strip_prefix(NAMED_TURN_SHAPE_VERSION)
+        .unwrap_or(shape);
     // Read one extra item so an oversized shape is rejected without
     // allocating a vector sized to the incoming prompt.
     let mut steps = shape.split(',').take(130).collect::<Vec<_>>();
@@ -1119,22 +1140,39 @@ pub(crate) fn turn_shape_session(payload: &str, seed: i64) -> u64 {
 }
 
 #[cfg(feature = "server")]
+const TURN_SHAPE_PREFIX: &str = "[[llmsim:s=";
+
+#[cfg(feature = "server")]
+const NAMED_TURN_SHAPE_VERSION: &str = "v2,";
+
+#[cfg(feature = "server")]
+fn delimited_turn_shape_payload(tail: &str) -> Option<&str> {
+    tail.split_once("]]").map(|(payload, _)| payload)
+}
+
+#[cfg(feature = "server")]
+fn named_turn_shape_payloads(text: &str) -> impl Iterator<Item = &str> {
+    text.split(TURN_SHAPE_PREFIX)
+        .skip(1)
+        .filter(|tail| tail.starts_with(NAMED_TURN_SHAPE_VERSION))
+        .filter_map(delimited_turn_shape_payload)
+}
+
+#[cfg(feature = "server")]
+fn split_turn_shape_payload(payload: &str) -> Option<(&str, i64)> {
+    let (shape, seed) = payload.split_once(" seed=")?;
+    Some((shape, seed.parse().ok()?))
+}
+
+#[cfg(feature = "server")]
 pub(crate) fn turn_shape_payload(text: &str) -> Option<(&str, i64)> {
-    const PREFIX: &str = "[[llmsim:s=";
-    fn parse(tail: &str) -> Option<(&str, i64)> {
-        let (payload, _) = tail.split_once("]]")?;
-        let (_, seed) = payload.split_once(" seed=")?;
-        Some((payload, seed.parse().ok()?))
-    }
-    let named = text.contains("[[llmsim:s=v2,");
-    let mut tails = text.split(PREFIX).skip(1);
-    if named {
-        tails
-            .filter(|tail| tail.starts_with("v2,"))
-            .filter_map(parse)
-            .last()
+    let parse = |payload| split_turn_shape_payload(payload).map(|(_, seed)| (payload, seed));
+    if text.contains("[[llmsim:s=v2,") {
+        named_turn_shape_payloads(text).filter_map(parse).last()
     } else {
-        parse(tails.next()?)
+        parse(delimited_turn_shape_payload(
+            text.split_once(TURN_SHAPE_PREFIX)?.1,
+        )?)
     }
 }
 

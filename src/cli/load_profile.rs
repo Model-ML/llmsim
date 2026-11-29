@@ -140,11 +140,7 @@ impl Config {
         model: &str,
         text: Option<&serde_json::Value>,
     ) -> Option<Duration> {
-        let format = text?.get("format")?;
-        if format["type"] != "json_schema" {
-            return None;
-        }
-        let name = format["name"].as_str()?;
+        let name = response_schema_name(text)?;
         let profile = self.response_schema_duration_ms.get(model)?.get(name)?;
         Some(profile.sample())
     }
@@ -304,10 +300,20 @@ impl Attempt {
     }
 }
 
+pub(super) fn response_schema_name(text: Option<&serde_json::Value>) -> Option<&str> {
+    let format = text?.get("format")?;
+    if format["type"] == "json_schema" {
+        return format["name"].as_str();
+    }
+    None
+}
+
+pub(super) type AuxiliaryCounts = BTreeMap<String, BTreeMap<&'static str, u64>>;
+
 #[derive(Default)]
 pub(super) struct LoadStats {
     pub(super) main_loop_requests: AtomicU64,
-    pub(super) auxiliary_requests: AtomicU64,
+    auxiliary_counts: Mutex<AuxiliaryCounts>,
     pub(super) shape_requests: AtomicU64,
     pub(super) shape_activation_requests: AtomicU64,
     pub(super) shape_tool_calls: AtomicU64,
@@ -333,6 +339,30 @@ pub(super) struct ModelRate {
 }
 
 impl LoadStats {
+    pub(super) fn record_auxiliary(&self, model: &str, purpose: &'static str) {
+        let mut counts = self
+            .auxiliary_counts
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let model = if model.len() > 128 || (counts.len() >= 127 && !counts.contains_key(model)) {
+            "_other"
+        } else {
+            model
+        };
+        *counts
+            .entry(model.to_owned())
+            .or_default()
+            .entry(purpose)
+            .or_default() += 1;
+    }
+
+    pub(super) fn auxiliary_counts(&self) -> AuxiliaryCounts {
+        self.auxiliary_counts
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
     pub(super) fn record_rate(&self, model: &str, tokens: u64, duration: Duration) {
         let mut rates = self.rates.lock().unwrap_or_else(|err| err.into_inner());
         if model.len() > 128 || (rates.len() >= 128 && !rates.contains_key(model)) {
