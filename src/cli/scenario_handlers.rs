@@ -82,6 +82,7 @@ pub fn responses_conversation(
     request: &ResponsesRequest,
 ) -> (Vec<ConversationMessage>, Vec<ToolSpec>) {
     let mut out = Vec::new();
+    let mut declarations = Vec::new();
     if let Some(i) = &request.instructions {
         out.push(ConversationMessage::new(MessageRole::System, i.clone()));
     }
@@ -126,12 +127,18 @@ pub fn responses_conversation(
                     InputItem::WebSearchCall { .. } => {
                         push_assistant(&mut out, String::new(), Vec::new())
                     }
+                    InputItem::AdditionalTools {
+                        role: InputRole::Developer,
+                        tools,
+                    } => {
+                        declarations.extend(tools);
+                    }
                     InputItem::ConfigurationUpdate { .. } | InputItem::AdditionalTools { .. } => {}
                 }
             }
         }
     }
-    let tools = request
+    let mut tools: Vec<_> = request
         .tools
         .iter()
         .flatten()
@@ -145,6 +152,20 @@ pub fn responses_conversation(
             _ => None,
         })
         .collect();
+    // The app declares activated toolkits in the Responses history.
+    for declaration in declarations.into_iter().rev() {
+        if declaration["type"] != "function" {
+            continue;
+        }
+        if let Some(name) = declaration["name"].as_str() {
+            if !tools.iter().any(|tool| tool.name == name) {
+                tools.push(ToolSpec {
+                    name: name.to_owned(),
+                    parameters: declaration.get("parameters").cloned(),
+                });
+            }
+        }
+    }
     (out, tools)
 }
 
@@ -352,7 +373,12 @@ async fn deliver<F: StepFrames>(
     body: impl FnOnce(Play) -> Response,
 ) -> Response {
     let output_tokens = play.output_tokens() as u32;
-    let shape_calls = inline.then_some(play.calls.len());
+    let shape_calls = inline.then(|| {
+        play.calls
+            .iter()
+            .map(|call| call.name.clone())
+            .collect::<Vec<_>>()
+    });
     if stream {
         let stats = state.stats.clone();
         let cut_stats = state.stats.clone();
@@ -362,7 +388,7 @@ async fn deliver<F: StepFrames>(
             if let (Some(state), Some(calls)) = (inline_state, shape_calls) {
                 state
                     .load_stats
-                    .record_shape_output(calls, output_tokens as usize);
+                    .record_shape_output(&calls, output_tokens as usize);
             }
         });
         let on_cut: Callback = Box::new(move || cut_stats.record_failed(0));
@@ -389,7 +415,7 @@ async fn deliver<F: StepFrames>(
     if let Some(calls) = shape_calls {
         state
             .load_stats
-            .record_shape_output(calls, output_tokens as usize);
+            .record_shape_output(&calls, output_tokens as usize);
     }
     body(play)
 }
@@ -431,7 +457,20 @@ pub(super) fn resolve_http(
     stream: bool,
     output_cap: Option<u32>,
 ) -> Result<Option<SelectedStep>, SimError> {
+    let side_call = state
+        .config
+        .response
+        .shape_auxiliary_user_prompt
+        .as_deref()
+        .is_some_and(|prompt| {
+            messages
+                .iter()
+                .rev()
+                .find(|m| m.role == MessageRole::User)
+                .is_some_and(|m| m.text.contains(prompt))
+        });
     let main_loop = stream
+        && !side_call
         && state
             .config
             .response
@@ -460,6 +499,7 @@ pub(super) fn resolve_http(
             state.config.response.target_tokens,
         )
         .map_err(|error| {
+            tracing::warn!(%model, %error, "Inline turn shape rejected");
             state.stats.record_failed(error.status_code());
             error.to_sim_error()
         })?

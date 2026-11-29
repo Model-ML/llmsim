@@ -37,7 +37,12 @@ Streaming requests with function tools can play inline markers. Set
 `[response].shape_main_loop_prompt` to a distinctive fragment of the agent
 system instructions to identify main-loop streams, including streams without
 tools. Auxiliary requests may carry the same user message and use ordinary
-generation. `GET /llmsim/stats` reports `main_loop_requests` and
+generation. If an auxiliary stream shares the agent system instructions,
+set `[response].shape_auxiliary_user_prompt` to distinctive text in its
+final user message. Day-profile v2 markers use the latest marked user
+message and read function declarations from Responses `additional_tools`
+developer history, including declarations after toolkit activation.
+`shape_tool_calls_by_name` counts emitted tools on completed inline streams. `GET /llmsim/stats` reports `main_loop_requests` and
 `auxiliary_requests` for generation requests classified by this rule.
 `shape_requests` counts the main-loop requests that resolved an inline step.
 The server releases active generation requests when the client disconnects.
@@ -56,7 +61,11 @@ as `{ median = 850, p99 = 2200 }`. The `*` wildcard matches any number of
 characters and `?` matches one. Exact names win, then the most literal
 characters, fewest wildcards, and alphabetically first glob. Models without a
 match use the existing `[latency]` settings or built-in model timings and
-`[response].target_tokens`. Profile TTFT includes the simulated startup wait.
+`[response].target_tokens`. Profile TTFT includes the simulated startup wait. To override the entire
+delay of a non-streaming Responses call with a specific JSON schema name,
+add a `[response_schema_duration_ms."<model>"]` table. For example,
+`Summary = { duration_ms = { median = 800, p99 = 1500 }, max_ms = 1800 }`
+applies only when the requested JSON schema is named `Summary`.
 Set `[latency].prefill_us_per_token` to add prompt-size-dependent prefill.
 
 The output-length distribution applies to the ordinary length-based

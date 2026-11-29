@@ -26,19 +26,24 @@ with tool calls, including parallel calls as one round. Keep this resolution
 independent of request order and server state. Play inline steps on streaming
 main-loop requests. Classify those streams by offered functions or, when
 configured, by a fragment of the system instructions. Count main-loop and
-auxiliary generation requests separately.
+auxiliary generation requests separately. Allow an explicit auxiliary
+control-message match for side calls sharing the same system instructions.
+For day-profile v2 markers, choose the latest marked user message.
 
 **R2**. Hash the marker payload and seed into the session identity. Pick and
 reuse only offered functions permitted by the optional allowlist. Produce
 arguments using the shared JSON Schema generator, and record a text
 substitution when no eligible tool is offered. Render normal terminal usage
-in the provider's wire format.
+in the provider's wire format. In Responses, include functions declared
+by developer `additional_tools` history in the available tool set.
 
 **R3**. Resolve optional glob-based model profiles for TTFT, output rate,
 and default output length. Fall back to existing defaults when no glob
 matches. Report the achieved rate for completed, profile-paced streams so
 load tests can detect drift against the configured rate. Scheduled output
 uses one clock per stream to avoid accumulating timer rounding at each delta.
+Allow an optional total delay profile for non-streaming Responses requests
+matched by exact model and JSON schema name.
 
 **R4**. A configured run seed makes random faults and named scenario retries
 reproducible for explicit history. Read the SDK's zero-based retry header

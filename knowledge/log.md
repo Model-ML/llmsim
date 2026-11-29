@@ -2,6 +2,10 @@
 
 ## 2026-11-29
 
+* **Agent replay.** [Load profiles](simulation/load-test-profiles.md) resolve tools
+  declared in Responses history, recognize auxiliary control messages, and
+  support schema-specific response delays.
+
 * **Anthropic follow-ups.** [Messages](apis/anthropic-api.md) accepts
   mid-conversation system messages and reports JSON extraction failures.
 * **Main-loop replay.** [Load profiles](simulation/load-test-profiles.md) classify

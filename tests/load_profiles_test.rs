@@ -510,6 +510,10 @@ async fn named_replay_uses_latest_turn_and_shapes_output_with_tools() {
     let stats: Value = serde_json::from_str(&stats).unwrap();
     assert_eq!(stats["shape_requests"], 2);
     assert_eq!(stats["shape_tool_calls"], 2);
+    assert_eq!(
+        stats["shape_tool_calls_by_name"],
+        json!({"web_search": 1, "url_scraper": 1})
+    );
     assert_eq!(stats["shape_output_tokens"], 160);
     assert_eq!(stats["shape_tool_substitutions"], 0);
 }
@@ -537,8 +541,13 @@ async fn named_replay_loads_deferred_toolkit_without_consuming_scripted_round() 
         "arguments": activation["arguments"], "call_id": activation["call_id"]}));
     input.push(json!({"type": "function_call_output",
         "output": "Toolkit loaded", "call_id": activation["call_id"]}));
+    input.push(
+        json!({"type": "additional_tools", "role": "developer", "tools": [
+            {"type": "function", "name": "exec_command"}
+        ]}),
+    );
     let mut req = responses_request(&input);
-    req["tools"] = json!([{"type": "function", "name": "exec_command"}]);
+    req["tools"] = json!([{"type": "function", "name": "activate_toolkit"}]);
     let (headers, wire) = post(&server, RESPONSES, 0, &req).await;
     assert_eq!(headers["x-llmsim-step"], "0");
     let items = events(&wire);
@@ -549,6 +558,41 @@ async fn named_replay_loads_deferred_toolkit_without_consuming_scripted_round() 
     assert_eq!(stats["shape_requests"], 2);
     assert_eq!(stats["shape_activation_requests"], 1);
     assert_eq!(stats["shape_tool_substitutions"], 0);
+}
+
+#[tokio::test]
+async fn replay_uses_the_complete_marker_after_a_truncated_quote() {
+    let server = router(config(""));
+    let req = responses_request(&[json!({
+        "role": "user",
+        "content": "Previous marker [[llmsim:s=v2,te1@3... current [[llmsim:s=v2,o24 seed=9]]"
+    })]);
+    let (headers, wire) = post(&server, RESPONSES, 0, &req).await;
+    assert_eq!(headers["x-llmsim-step"], "0");
+    assert_eq!(completed(&events(&wire))["usage"]["output_tokens"], 24);
+}
+
+#[tokio::test]
+async fn a_compaction_side_call_can_share_agent_instructions_and_history() {
+    let server = router(config(
+        r#"
+[response]
+shape_main_loop_prompt = "You are a Model ML AI agent."
+shape_auxiliary_user_prompt = "Your answer has been sent and your context has passed"
+"#,
+    ));
+    let mut req = responses_request(&[
+        json!({"role": "user", "content": "[[llmsim:s=v2,te1@..."}),
+        json!({"role": "user", "content": "Your answer has been sent and your context has passed the limit."}),
+    ]);
+    req["instructions"] = json!("You are a Model ML AI agent.");
+    let (headers, _) = post(&server, RESPONSES, 0, &req).await;
+    assert!(!headers.contains_key("x-llmsim-step"));
+    let (_, _, stats) = request(&server, "/llmsim/stats", 0, None).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&stats).unwrap()["auxiliary_requests"],
+        1
+    );
 }
 
 #[tokio::test]

@@ -1120,10 +1120,22 @@ pub(crate) fn turn_shape_session(payload: &str, seed: i64) -> u64 {
 
 #[cfg(feature = "server")]
 pub(crate) fn turn_shape_payload(text: &str) -> Option<(&str, i64)> {
-    let (_, tail) = text.split_once("[[llmsim:s=")?;
-    let (payload, _) = tail.split_once("]]")?;
-    let (_, seed) = payload.split_once(" seed=")?;
-    Some((payload, seed.parse().ok()?))
+    const PREFIX: &str = "[[llmsim:s=";
+    fn parse(tail: &str) -> Option<(&str, i64)> {
+        let (payload, _) = tail.split_once("]]")?;
+        let (_, seed) = payload.split_once(" seed=")?;
+        Some((payload, seed.parse().ok()?))
+    }
+    let named = text.contains("[[llmsim:s=v2,");
+    let mut tails = text.split(PREFIX).skip(1);
+    if named {
+        tails
+            .filter(|tail| tail.starts_with("v2,"))
+            .filter_map(parse)
+            .last()
+    } else {
+        parse(tails.next()?)
+    }
 }
 
 /// Domain-separated random seed for a fault on a particular SDK attempt.

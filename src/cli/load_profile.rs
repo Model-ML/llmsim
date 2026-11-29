@@ -7,7 +7,7 @@ use crate::scenario::{self, ConversationMessage, MessageRole, Resolution, ValueR
 use axum::http::HeaderMap;
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -52,6 +52,20 @@ impl ModelProfile {
             ));
         }
         Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponseSchemaTiming {
+    pub duration_ms: ValueRange,
+    pub max_ms: Option<u64>,
+}
+
+impl ResponseSchemaTiming {
+    pub(super) fn sample(&self) -> Duration {
+        let ms = self.duration_ms.sample_random();
+        Duration::from_millis(ms.min(self.max_ms.unwrap_or(u64::MAX)))
     }
 }
 
@@ -119,6 +133,20 @@ impl Config {
             crate::create_generator(name, self.response.target_tokens).generate(request),
             None,
         )
+    }
+
+    pub(super) fn response_schema_delay(
+        &self,
+        model: &str,
+        text: Option<&serde_json::Value>,
+    ) -> Option<Duration> {
+        let format = text?.get("format")?;
+        if format["type"] != "json_schema" {
+            return None;
+        }
+        let name = format["name"].as_str()?;
+        let profile = self.response_schema_duration_ms.get(model)?.get(name)?;
+        Some(profile.sample())
     }
 
     pub(super) fn response_delay(
@@ -285,6 +313,7 @@ pub(super) struct LoadStats {
     pub(super) shape_tool_calls: AtomicU64,
     pub(super) shape_output_tokens: AtomicU64,
     pub(super) shape_tool_substitutions: AtomicU64,
+    shape_tool_calls_by_name: Mutex<BTreeMap<String, u64>>,
     rates: Mutex<HashMap<String, RateSample>>,
 }
 
@@ -339,15 +368,67 @@ impl LoadStats {
             .collect()
     }
 
-    pub(super) fn record_shape_output(&self, calls: usize, tokens: usize) {
+    pub(super) fn shape_tool_calls_by_name(&self) -> BTreeMap<String, u64> {
+        self.shape_tool_calls_by_name
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    pub(super) fn record_shape_output(&self, calls: &[String], tokens: usize) {
         self.shape_tool_calls
-            .fetch_add(calls as u64, Ordering::Relaxed);
+            .fetch_add(calls.len() as u64, Ordering::Relaxed);
         self.shape_output_tokens
             .fetch_add(tokens as u64, Ordering::Relaxed);
+        if !calls.is_empty() {
+            let mut counts = self
+                .shape_tool_calls_by_name
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            for name in calls {
+                if name.len() <= 128 && (counts.len() < 128 || counts.contains_key(name)) {
+                    *counts.entry(name.clone()).or_default() += 1;
+                }
+            }
+        }
     }
 
     pub(super) fn substituted(&self) {
         self.shape_tool_substitutions
             .fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod schema_timing_tests {
+    use super::*;
+
+    #[test]
+    fn schema_timing_matches_model_and_name_and_caps_the_duration() {
+        let config = Config::from_toml(
+            r#"
+[response_schema_duration_ms."gpt-6-luna"]
+_AutoRouterOutput = { duration_ms = 4000, max_ms = 3800 }
+"#,
+        )
+        .unwrap();
+        let text = serde_json::json!({
+            "format": {"type": "json_schema", "name": "_AutoRouterOutput"}
+        });
+        assert_eq!(
+            config.response_schema_delay("gpt-6-luna", Some(&text)),
+            Some(Duration::from_millis(3800))
+        );
+        assert_eq!(
+            config.response_schema_delay("gpt-6.2-sol", Some(&text)),
+            None
+        );
+        let other = serde_json::json!({
+            "format": {"type": "json_schema", "name": "Other"}
+        });
+        assert_eq!(
+            config.response_schema_delay("gpt-6-luna", Some(&other)),
+            None
+        );
     }
 }

@@ -1,7 +1,7 @@
 // Server Configuration Module
 // Handles configuration from files and environment variables.
 
-use super::load_profile::{ModelProfile, TokenEstimate};
+use super::load_profile::{ModelProfile, ResponseSchemaTiming, TokenEstimate};
 use crate::{ErrorConfig, LatencyProfile};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -14,6 +14,8 @@ pub struct Config {
     pub token_estimate: TokenEstimate,
     #[serde(default)]
     pub model_profiles: BTreeMap<String, ModelProfile>,
+    #[serde(default)]
+    pub response_schema_duration_ms: BTreeMap<String, BTreeMap<String, ResponseSchemaTiming>>,
     #[serde(default)]
     pub server: ServerConfig,
     #[serde(default)]
@@ -276,6 +278,9 @@ pub struct ResponseConfig {
     /// When set, streaming main-loop requests must include this text in system instructions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape_main_loop_prompt: Option<String>,
+    /// The latest user message can identify an auxiliary stream sharing the agent instructions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shape_auxiliary_user_prompt: Option<String>,
     /// Generator type: "lorem", "echo", "random", "sequence", "fixed:..."
     #[serde(default = "default_generator")]
     pub generator: String,
@@ -327,6 +332,7 @@ impl Default for ResponseConfig {
         Self {
             shape_tool_allowlist: Vec::new(),
             shape_main_loop_prompt: None,
+            shape_auxiliary_user_prompt: None,
             generator: default_generator(),
             target_tokens: default_target_tokens(),
             script_path: None,

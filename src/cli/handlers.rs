@@ -888,6 +888,7 @@ pub async fn get_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse 
         shape_requests: u64,
         shape_activation_requests: u64,
         shape_tool_calls: u64,
+        shape_tool_calls_by_name: std::collections::BTreeMap<String, u64>,
         shape_output_tokens: u64,
         shape_tool_substitutions: u64,
         model_output_rates: std::collections::HashMap<String, super::load_profile::ModelRate>,
@@ -918,6 +919,7 @@ pub async fn get_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse 
             .load_stats
             .shape_tool_calls
             .load(std::sync::atomic::Ordering::Relaxed),
+        shape_tool_calls_by_name: state.load_stats.shape_tool_calls_by_name(),
         shape_output_tokens: state
             .load_stats
             .shape_output_tokens
@@ -1336,11 +1338,16 @@ pub async fn create_response(
             .unwrap())
     } else {
         // Non-streaming response - simulate time to generate
-        let delay = state.config.response_delay(
-            &request.model,
-            &result.latency,
-            result.usage.output_tokens as usize - result.reasoning_tokens,
-        );
+        let delay = state
+            .config
+            .response_schema_delay(&request.model, request.text.as_ref())
+            .unwrap_or_else(|| {
+                state.config.response_delay(
+                    &request.model,
+                    &result.latency,
+                    result.usage.output_tokens as usize - result.reasoning_tokens,
+                )
+            });
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
