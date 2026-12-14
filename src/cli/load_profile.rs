@@ -159,6 +159,46 @@ impl Config {
 }
 
 impl AppState {
+    pub(super) fn stats_snapshot(&self) -> impl Serialize {
+        #[derive(Serialize)]
+        struct Snapshot {
+            #[serde(flatten)]
+            base: crate::stats::StatsSnapshot,
+            instance_id: String,
+            main_loop_requests: u64,
+            auxiliary_requests: u64,
+            auxiliary_requests_by_model_and_purpose: AuxiliaryCounts,
+            shape_requests: u64,
+            shape_activation_requests: u64,
+            shape_tool_calls: u64,
+            shape_tool_calls_by_name: BTreeMap<String, u64>,
+            shape_output_tokens: u64,
+            shape_tool_substitutions: u64,
+            model_output_rates: HashMap<String, ModelRate>,
+        }
+        let base = self.stats.snapshot();
+        let load = &self.load_stats;
+        let model_output_rates = load.rates(&self.config, base.model_requests.keys().cloned());
+        let auxiliary_counts = load.auxiliary_counts();
+        Snapshot {
+            base,
+            instance_id: self.instance_id.clone(),
+            main_loop_requests: load.main_loop_requests.load(Ordering::Relaxed),
+            auxiliary_requests: auxiliary_counts
+                .values()
+                .flat_map(|counts| counts.values())
+                .sum(),
+            auxiliary_requests_by_model_and_purpose: auxiliary_counts,
+            shape_requests: load.shape_requests.load(Ordering::Relaxed),
+            shape_activation_requests: load.shape_activation_requests.load(Ordering::Relaxed),
+            shape_tool_calls: load.shape_tool_calls.load(Ordering::Relaxed),
+            shape_tool_calls_by_name: load.shape_tool_calls_by_name(),
+            shape_output_tokens: load.shape_output_tokens.load(Ordering::Relaxed),
+            shape_tool_substitutions: load.shape_tool_substitutions.load(Ordering::Relaxed),
+            model_output_rates,
+        }
+    }
+
     pub(super) fn stream_pacer(&self, model: &str, tokens: usize) -> Option<StreamPacer> {
         let profile = self.config.model_profile(model)?;
         let stats = self.load_stats.clone();

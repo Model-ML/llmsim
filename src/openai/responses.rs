@@ -7,13 +7,47 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Input for a Responses API request - can be a string or array of items
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum ResponsesInput {
     /// Simple text input
     Text(String),
     /// Array of input items (messages, etc.)
     Items(Vec<InputItem>),
+}
+
+// Dispatch by JSON type so an invalid history item retains its own error
+// instead of Serde's generic untagged-enum error.
+impl<'de> Deserialize<'de> for ResponsesInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct InputVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for InputVisitor {
+            type Value = ResponsesInput;
+
+            fn expecting(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                fmt.write_str("text or an array of Responses input items")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(ResponsesInput::Text(value.to_owned()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(ResponsesInput::Text(value))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                items: A,
+            ) -> Result<Self::Value, A::Error> {
+                Vec::deserialize(serde::de::value::SeqAccessDeserializer::new(items))
+                    .map(ResponsesInput::Items)
+            }
+        }
+
+        deserializer.deserialize_any(InputVisitor)
+    }
 }
 
 /// An input item in the Responses API.

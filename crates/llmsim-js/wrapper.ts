@@ -15,8 +15,20 @@ import type * as NativeModule from "./index.cjs";
 const require = createRequire(import.meta.url);
 const native = require("./index.cjs") as typeof NativeModule;
 
+type ValueRange = number | [number, number] | { median: number; p99: number };
+
 /** Config shaped like the `llmsim serve` TOML file. Unknown keys are ignored. */
 export interface LlmSimConfig {
+  token_estimate?: "tiktoken" | "bytes";
+  model_profiles?: Record<string, {
+    ttft_ms?: ValueRange;
+    tokens_per_second?: number;
+    output_tokens?: ValueRange;
+  }>;
+  response_schema_duration_ms?: Record<string, Record<string, {
+    duration_ms?: ValueRange;
+    max_ms?: number | null;
+  }>>;
   server?: { host?: string; port?: number; max_websocket_connections?: number; call_log?: boolean };
   latency?: {
     profile?: string;
@@ -24,14 +36,20 @@ export interface LlmSimConfig {
     ttft_stddev_ms?: number;
     tbt_mean_ms?: number;
     tbt_stddev_ms?: number;
+    prefill_us_per_token?: number | null;
   };
   response?: {
     generator?: string;
     target_tokens?: number;
     script_path?: string;
     scenarios_path?: string;
+    shape_latest_user?: boolean;
+    shape_tool_allowlist?: string[];
+    shape_main_loop_prompt?: string;
+    shape_auxiliary_user_prompt?: string;
   };
   errors?: {
+    seed?: number | null;
     rate_limit_rate?: number;
     server_error_rate?: number;
     timeout_rate?: number;
@@ -64,8 +82,18 @@ export interface ServerOptions {
   scenarios?: string;
 }
 
-/** Counters reported by `GET /llmsim/stats`. */
+/** Streaming output measurements for one profiled model. */
+export interface ModelRate {
+  configured_tokens_per_second: number;
+  achieved_tokens_per_second: number | null;
+  completed_streams: number;
+  output_tokens: number;
+  generation_seconds: number;
+}
+
+/** Snapshot reported by `GET /llmsim/stats`. */
 export interface Stats {
+  instance_id: string;
   uptime_secs: number;
   total_requests: number;
   active_requests: number;
@@ -77,11 +105,14 @@ export interface Stats {
   messages_requests: number;
   image_requests: number;
   systemone_requests: number;
+  embeddings_requests: number;
+  gemini_requests: number;
   active_websocket_connections: number;
   prompt_tokens: number;
   completion_tokens: number;
   total_tokens: number;
   total_errors: number;
+  anthropic_json_rejections: number;
   rate_limit_errors: number;
   server_errors: number;
   timeout_errors: number;
@@ -90,6 +121,16 @@ export interface Stats {
   min_latency_ms: number | null;
   max_latency_ms: number | null;
   model_requests: Record<string, number>;
+  main_loop_requests: number;
+  auxiliary_requests: number;
+  auxiliary_requests_by_model_and_purpose: Record<string, Record<string, number>>;
+  shape_requests: number;
+  shape_activation_requests: number;
+  shape_tool_calls: number;
+  shape_tool_calls_by_name: Record<string, number>;
+  shape_output_tokens: number;
+  shape_tool_substitutions: number;
+  model_output_rates: Record<string, ModelRate>;
 }
 
 /** Version of the native addon. */
@@ -189,7 +230,7 @@ export class Server implements AsyncDisposable {
     return `${this.url}/openresponses/v1`;
   }
 
-  /** Request, token, and latency counters. Throws once stopped. */
+  /** Live snapshot matching `GET /llmsim/stats`. Throws once stopped. */
   stats(): Stats {
     return JSON.parse(this.#native.statsJson()) as Stats;
   }

@@ -12,7 +12,7 @@
 // - An Anthropic user message carrying `tool_result` blocks is tool output;
 //   only its text blocks (if any) count as a new user message.
 
-use super::handlers::{responses_cache_usage, sim_error_to_responses_api_response};
+use super::handlers::{sim_error_to_responses_api_response, ResponsesPrompt};
 use super::load_profile::Attempt;
 use super::state::AppState;
 use crate::anthropic::{
@@ -586,7 +586,7 @@ pub(super) async fn responses(
     request_start: Instant,
     step: SelectedStep,
     retry: Attempt,
-    input_tokens: usize,
+    prompt: ResponsesPrompt,
 ) -> Response {
     let SelectedStep {
         resolution,
@@ -611,13 +611,8 @@ pub(super) async fn responses(
     if substituted {
         state.load_stats.substituted();
     }
-    let cache = responses_cache_usage(
-        state,
-        &request.model,
-        &request.input,
-        &request.instructions,
-        input_tokens,
-    );
+    let input_tokens = prompt.tokens;
+    let cache = prompt.cache_usage(state, &request.model);
     play.pacing.latency = play
         .pacing
         .latency

@@ -55,6 +55,42 @@ test("echo generator and stats", async () => {
   }
 });
 
+test("inline replay stats match HTTP after a profiled stream", async () => {
+  const sim = await Server.start({
+    config: {
+      response: { shape_latest_user: true, shape_main_loop_prompt: "Test agent" },
+      model_profiles: { "gpt-4o": { ttft_ms: 0, tokens_per_second: 1000, output_tokens: 8 } },
+    },
+  });
+  try {
+    const response = await fetch(`${sim.openaiBaseUrl}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-4o",
+        stream: true,
+        messages: [
+          { role: "system", content: "Test agent" },
+          { role: "user", content: "Previous request" },
+          { role: "user", content: "[[llmsim:s=o8 seed=2]]" },
+        ],
+      }),
+    });
+    assert.equal(response.status, 200);
+    await response.text();
+    const stats = sim.stats();
+    const wire = await (await fetch(`${sim.url}/llmsim/stats`)).json();
+    assert.deepEqual(Object.keys(stats).sort(), Object.keys(wire).sort());
+    assert.equal(stats.instance_id, wire.instance_id);
+    assert.equal(stats.shape_requests, 1);
+    assert.deepEqual(stats.model_output_rates, wire.model_output_rates);
+    assert.equal(stats.model_output_rates["gpt-4o"].completed_streams, 1);
+    assert.ok(stats.model_output_rates["gpt-4o"].generation_seconds > 0);
+  } finally {
+    await sim.stop();
+  }
+});
+
 test("config sources merge: toml < config < shortcuts", async () => {
   const toml = '[response]\ngenerator = "fixed:from toml"\ntarget_tokens = 5\n';
   const cfg = resolveConfig({ toml, config: { latency: { profile: "instant" } }, targetTokens: 9 });

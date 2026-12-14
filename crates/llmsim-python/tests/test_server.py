@@ -48,6 +48,11 @@ def test_echo_generator_via_raw_http_and_stats():
         stats = sim.stats()
         assert stats["total_requests"] == 1
         assert stats["completions_requests"] == 1
+        assert stats["auxiliary_requests"] == 1
+        wire = _get(f"{sim.url}/llmsim/stats")
+        for snapshot in (stats, wire):
+            del snapshot["uptime_secs"], snapshot["requests_per_second"]
+        assert stats == wire
 
 
 def test_config_dict_and_toml_merge():

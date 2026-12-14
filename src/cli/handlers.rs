@@ -32,7 +32,7 @@ use crate::{
 };
 use axum::{
     body::Body,
-    extract::{Path, State},
+    extract::{rejection::JsonRejection, Path, State},
     http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
@@ -56,8 +56,6 @@ pub(crate) struct ResponseGenerationResult {
 /// Parameters for response generation.
 pub(crate) struct ResponseGenerationParams<'a> {
     pub model: &'a str,
-    pub input: &'a ResponsesInput,
-    pub instructions: &'a Option<String>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub max_output_tokens: Option<u32>,
@@ -158,13 +156,7 @@ pub(crate) fn generate_responses_result(
     let input_tokens = params.prompt.tokens;
     let output_tokens =
         crate::count_tokens_default(&content).unwrap_or(content.split_whitespace().count());
-    let cache = responses_cache_usage(
-        state,
-        params.model,
-        params.input,
-        params.instructions,
-        input_tokens,
-    );
+    let cache = params.prompt.cache_usage(state, params.model);
 
     // Reasoning tokens
     let reasoning_tokens = match budget {
@@ -705,7 +697,7 @@ async fn handle_scripted_responses_api(
     request: ResponsesRequest,
     request_start: Instant,
     script: Arc<crate::script::Script>,
-    input_tokens: usize,
+    prompt: ResponsesPrompt,
 ) -> Response {
     let turn_index = script.cursor();
     let next = script.next_turn();
@@ -731,13 +723,8 @@ async fn handle_scripted_responses_api(
         }
     };
 
-    let cache = responses_cache_usage(
-        &state,
-        &request.model,
-        &request.input,
-        &request.instructions,
-        input_tokens,
-    );
+    let input_tokens = prompt.tokens;
+    let cache = prompt.cache_usage(&state, &request.model);
     let text_for_usage = text.as_deref().unwrap_or_default();
     let output_text_tokens = crate::count_tokens_default(text_for_usage)
         .unwrap_or(text_for_usage.split_whitespace().count());
@@ -872,62 +859,7 @@ fn sim_error_to_response(err: &SimError) -> Response {
 
 /// GET /llmsim/stats - Get server statistics
 pub async fn get_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    #[derive(serde::Serialize)]
-    struct Snapshot {
-        #[serde(flatten)]
-        base: crate::stats::StatsSnapshot,
-        instance_id: String,
-        main_loop_requests: u64,
-        auxiliary_requests: u64,
-        auxiliary_requests_by_model_and_purpose: super::load_profile::AuxiliaryCounts,
-        shape_requests: u64,
-        shape_activation_requests: u64,
-        shape_tool_calls: u64,
-        shape_tool_calls_by_name: std::collections::BTreeMap<String, u64>,
-        shape_output_tokens: u64,
-        shape_tool_substitutions: u64,
-        model_output_rates: std::collections::HashMap<String, super::load_profile::ModelRate>,
-    }
-    let base = state.stats.snapshot();
-    let model_output_rates = state
-        .load_stats
-        .rates(&state.config, base.model_requests.keys().cloned());
-    let auxiliary_counts = state.load_stats.auxiliary_counts();
-    Json(Snapshot {
-        base,
-        instance_id: state.instance_id.clone(),
-        main_loop_requests: state
-            .load_stats
-            .main_loop_requests
-            .load(std::sync::atomic::Ordering::Relaxed),
-        auxiliary_requests: auxiliary_counts
-            .values()
-            .flat_map(|counts| counts.values())
-            .sum(),
-        auxiliary_requests_by_model_and_purpose: auxiliary_counts,
-        shape_requests: state
-            .load_stats
-            .shape_requests
-            .load(std::sync::atomic::Ordering::Relaxed),
-        shape_activation_requests: state
-            .load_stats
-            .shape_activation_requests
-            .load(std::sync::atomic::Ordering::Relaxed),
-        shape_tool_calls: state
-            .load_stats
-            .shape_tool_calls
-            .load(std::sync::atomic::Ordering::Relaxed),
-        shape_tool_calls_by_name: state.load_stats.shape_tool_calls_by_name(),
-        shape_output_tokens: state
-            .load_stats
-            .shape_output_tokens
-            .load(std::sync::atomic::Ordering::Relaxed),
-        shape_tool_substitutions: state
-            .load_stats
-            .shape_tool_substitutions
-            .load(std::sync::atomic::Ordering::Relaxed),
-        model_output_rates,
-    })
+    Json(state.stats_snapshot())
 }
 
 /// POST /openresponses/v1/responses - OpenResponses API endpoint
@@ -1183,9 +1115,19 @@ pub async fn get_model(
 pub async fn create_response(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(mut request): Json<ResponsesRequest>,
+    request: Result<Json<ResponsesRequest>, JsonRejection>,
 ) -> Result<Response, AppError> {
     let request_start = Instant::now();
+    let Json(mut request) = match request {
+        Ok(request) => request,
+        Err(rejection) => {
+            let status = rejection.status();
+            state.stats.record_failed(status.as_u16());
+            let error =
+                crate::openai::ResponsesError::new("invalid_request_error", rejection.body_text());
+            return Ok((status, Json(ResponsesErrorResponse { error })).into_response());
+        }
+    };
 
     tracing::info!(
         model = %request.model,
@@ -1236,7 +1178,8 @@ pub async fn create_response(
 
     // Reject requests over the model's context window or output cap.
     let prompt = responses_prompt(
-        state.config.token_estimate,
+        &state.config,
+        &request.model,
         &request.input,
         &request.instructions,
         request.tools.as_deref(),
@@ -1274,7 +1217,7 @@ pub async fn create_response(
                 request_start,
                 step,
                 retry,
-                prompt.tokens,
+                prompt,
             )
             .await);
         }
@@ -1292,7 +1235,7 @@ pub async fn create_response(
                 request,
                 request_start,
                 script,
-                prompt.tokens,
+                prompt,
             )
             .await);
         }
@@ -1303,8 +1246,6 @@ pub async fn create_response(
         &state,
         &ResponseGenerationParams {
             model: &request.model,
-            input: &request.input,
-            instructions: &request.instructions,
             temperature: request.temperature,
             top_p: request.top_p,
             max_output_tokens: request.max_output_tokens,
@@ -1561,17 +1502,20 @@ pub async fn create_image(
 
 pub(crate) struct ResponsesPrompt {
     text: String,
-    tokens: usize,
+    pub(super) tokens: usize,
+    prefixes: Vec<super::prompt_cache::Prefix>,
 }
 
 pub(super) fn responses_prompt(
-    estimate: TokenEstimate,
+    config: &super::Config,
+    model: &str,
     input: &ResponsesInput,
     instructions: &Option<String>,
     tools: Option<&[crate::openai::ResponsesTool]>,
 ) -> ResponsesPrompt {
     use crate::openai::ContentPart;
 
+    let estimate = config.token_estimate;
     let text = extract_input_text(input, instructions);
     let replay_tokens: usize = match input {
         ResponsesInput::Text(_) => 0,
@@ -1590,55 +1534,69 @@ pub(super) fn responses_prompt(
                 InputItem::AdditionalTools { tools, .. } => {
                     estimate.count(&serde_json::to_string(tools).unwrap_or_default())
                 }
-                _ => 0,
+                InputItem::WebSearchCall { fields } => {
+                    estimate.count(&serde_json::to_string(fields).unwrap_or_default())
+                }
+                InputItem::ConfigurationUpdate { reasoning } => {
+                    estimate.count(&reasoning.to_string())
+                }
+                InputItem::Message { .. } | InputItem::Reasoning { .. } => 0,
             })
             .sum(),
     };
-    let tokens = estimate.count(&text)
-        + replay_tokens
-        + count_responses_input_image_tokens(input)
-        + tools.filter(|tools| !tools.is_empty()).map_or(0, |tools| {
-            estimate.count(&serde_json::to_string(tools).unwrap_or_default())
-        });
-    ResponsesPrompt { text, tokens }
-}
-
-pub(super) fn responses_cache_usage(
-    state: &AppState,
-    model: &str,
-    input: &ResponsesInput,
-    instructions: &Option<String>,
-    input_tokens: usize,
-) -> ResponsesInputTokensDetails {
-    if !state.config.response.prompt_caching {
-        return ResponsesInputTokensDetails::default();
-    }
+    let mut tokens =
+        estimate.count(&text) + replay_tokens + count_responses_input_image_tokens(input);
+    // Offered functions precede the conversation. Changing a schema must
+    // invalidate the remaining prefix, even when the user text is unchanged.
     let mut prefixes = super::prompt_cache::PrefixBuilder::new(model);
-    let mut push = |piece: &str| {
-        prefixes.push(piece, state.config.token_estimate.count(piece));
-    };
-    if let Some(instructions) = instructions {
-        push(instructions);
+    for tool in tools.unwrap_or_default() {
+        let schema = serde_json::to_string(tool).unwrap_or_default();
+        let count = estimate.count(&schema);
+        tokens += count;
+        if config.response.prompt_caching {
+            prefixes.push(&schema, count);
+        }
     }
-    match input {
-        ResponsesInput::Text(text) => push(text),
-        ResponsesInput::Items(items) => {
-            for item in items {
-                push(&serde_json::to_string(item).unwrap_or_default());
+    if config.response.prompt_caching && tokens >= super::prompt_cache::MIN_CACHEABLE_TOKENS {
+        let mut push = |piece: &str| {
+            prefixes.push(piece, estimate.count(piece));
+        };
+        if let Some(instructions) = instructions {
+            push(instructions);
+        }
+        match input {
+            ResponsesInput::Text(text) => push(text),
+            ResponsesInput::Items(items) => {
+                for item in items {
+                    push(&serde_json::to_string(item).unwrap_or_default());
+                }
             }
         }
     }
-    let (cached, written) =
-        state
-            .prompt_cache
-            .openai_usage(&prefixes.prefixes, input_tokens, Instant::now());
-    ResponsesInputTokensDetails {
-        cached_tokens: cached as u32,
-        cache_write_tokens: if reports_openai_cache_writes(model) {
-            written as u32
-        } else {
-            0
-        },
+    ResponsesPrompt {
+        text,
+        tokens,
+        prefixes: prefixes.prefixes,
+    }
+}
+
+impl ResponsesPrompt {
+    pub(super) fn cache_usage(&self, state: &AppState, model: &str) -> ResponsesInputTokensDetails {
+        if self.prefixes.is_empty() {
+            return ResponsesInputTokensDetails::default();
+        }
+        let (cached, written) =
+            state
+                .prompt_cache
+                .openai_usage(&self.prefixes, self.tokens, Instant::now());
+        ResponsesInputTokensDetails {
+            cached_tokens: cached as u32,
+            cache_write_tokens: if reports_openai_cache_writes(model) {
+                written as u32
+            } else {
+                0
+            },
+        }
     }
 }
 

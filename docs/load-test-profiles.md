@@ -51,7 +51,9 @@ containing a complete marker. An unclosed marker in a history excerpt is
 ignored. A closed marker with invalid syntax or counts is rejected.
 Day-profile playback reads Responses `additional_tools` declarations after
 toolkit activation. A supplied role must be `developer`. Omitting the role
-retains the implicit developer declaration. For permitted deferred targets
+retains the implicit developer declaration. An invalid role returns HTTP 422
+with a JSON `invalid_request_error` and increments `total_errors`.
+For permitted deferred targets
 (`exec_command` and `url_scraper`), an offered `activate_toolkit` helper can
 run without its own allowlist entry. Activation does not advance the scripted
 round or its fault key.
@@ -119,7 +121,9 @@ endpoints, and for Anthropic's count-tokens endpoint. Output usage is counted
 separately. OpenAI reports cached reads in input token details and estimates
 writes for GPT-5.6 and later at the simulator's existing implicit prefix
 boundaries. Responses checks the context limit using the same prompt estimate
-as usage, including tool definitions and replayed outputs. Ordinary Responses
+as usage, including tool definitions, replayed web searches and function
+outputs. Offered tool definitions form the first cache boundaries. Changing
+a definition invalidates the cached conversation after it. Ordinary Responses
 and Chat Completions include hidden reasoning in billed output, and apply
 post-TTFT pacing to visible tokens in both streaming and non-streaming modes.
 Inline shapes give a single output budget and simulate no hidden reasoning. Anthropic

@@ -185,15 +185,14 @@ async fn handle_ws_connection(mut socket: WebSocket, state: Arc<AppState>) {
                             &state,
                             &ResponseGenerationParams {
                                 model: &body.model,
-                                input: &body.input,
-                                instructions: &body.instructions,
                                 temperature: body.temperature,
                                 top_p: body.top_p,
                                 max_output_tokens: body.max_output_tokens,
                                 reasoning: &body.reasoning,
                                 text: &body.text,
                                 prompt: responses_prompt(
-                                    state.config.token_estimate,
+                                    &state.config,
+                                    &body.model,
                                     &body.input,
                                     &body.instructions,
                                     body.tools.as_deref(),

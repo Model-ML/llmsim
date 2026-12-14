@@ -12,30 +12,16 @@ use futures_core::Stream;
 use std::pin::Pin;
 use tokio::time::sleep;
 
-/// Type alias for on-complete callback
-type OnCompleteCallback = Box<dyn FnOnce() + Send>;
+type CleanupCallback = Box<dyn FnOnce() + Send>;
 pub(crate) type ResponseCompleted = Box<dyn FnOnce(&ResponsesResponse) + Send>;
 
-/// Ensures completion callback runs exactly once, including when stream is dropped early.
-struct CompletionGuard {
-    callback: Option<OnCompleteCallback>,
-}
+struct CleanupGuard(Option<CleanupCallback>);
 
-impl CompletionGuard {
-    fn new(callback: Option<OnCompleteCallback>) -> Self {
-        Self { callback }
-    }
-
-    fn complete(&mut self) {
-        if let Some(callback) = self.callback.take() {
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        if let Some(callback) = self.0.take() {
             callback();
         }
-    }
-}
-
-impl Drop for CompletionGuard {
-    fn drop(&mut self) {
-        self.complete();
     }
 }
 
@@ -61,7 +47,7 @@ pub struct ResponsesTokenStream {
     reasoning_summary: Option<String>,
     output_pacer: Option<StreamPacer>,
     /// Cleanup callback, also invoked if a polled stream drops early.
-    on_complete: Option<OnCompleteCallback>,
+    on_cleanup: Option<CleanupCallback>,
     /// Success callback, invoked only for the response.completed event.
     on_response_completed: Option<ResponseCompleted>,
 }
@@ -84,7 +70,7 @@ impl ResponsesTokenStream {
             include_reasoning: false,
             reasoning_summary: None,
             output_pacer: None,
-            on_complete: None,
+            on_cleanup: None,
             on_response_completed: None,
         }
     }
@@ -94,7 +80,7 @@ impl ResponsesTokenStream {
     where
         F: FnOnce() + Send + 'static,
     {
-        self.on_complete = Some(Box::new(callback));
+        self.on_cleanup = Some(Box::new(callback));
         self
     }
 
@@ -140,14 +126,14 @@ impl ResponsesTokenStream {
         let content = self.content.clone();
         let include_reasoning = self.include_reasoning;
         let reasoning_summary = self.reasoning_summary.clone();
-        let on_complete = self.on_complete;
+        let on_cleanup = self.on_cleanup;
         let on_response_completed = self.on_response_completed;
 
         let mut output_pacer = self.output_pacer;
         let chunks = content_tokens.len();
 
         Box::pin(stream! {
-            let mut completion_guard = CompletionGuard::new(on_complete);
+            let _cleanup = CleanupGuard(on_cleanup);
 
             // Global sequence number — incremented for every event
             let mut seq: u32 = 0;
@@ -336,9 +322,6 @@ impl ResponsesTokenStream {
                 callback(&final_response);
             }
             yield ResponsesStreamEvent::response_completed(final_response, seq);
-
-            // Invoke completion callback
-            completion_guard.complete();
         })
     }
 }
@@ -351,7 +334,7 @@ pub struct ResponsesTokenStreamBuilder {
     usage: ResponsesUsage,
     include_reasoning: bool,
     reasoning_summary: Option<String>,
-    on_complete: Option<OnCompleteCallback>,
+    on_cleanup: Option<CleanupCallback>,
     on_response_completed: Option<ResponseCompleted>,
 }
 
@@ -372,7 +355,7 @@ impl ResponsesTokenStreamBuilder {
             },
             include_reasoning: false,
             reasoning_summary: None,
-            on_complete: None,
+            on_cleanup: None,
             on_response_completed: None,
         }
     }
@@ -401,7 +384,7 @@ impl ResponsesTokenStreamBuilder {
     where
         F: FnOnce() + Send + 'static,
     {
-        self.on_complete = Some(Box::new(callback));
+        self.on_cleanup = Some(Box::new(callback));
         self
     }
 
@@ -411,9 +394,7 @@ impl ResponsesTokenStreamBuilder {
         stream.include_reasoning = self.include_reasoning;
         stream.reasoning_summary = self.reasoning_summary;
         stream.on_response_completed = self.on_response_completed;
-        if let Some(on_complete) = self.on_complete {
-            stream = stream.with_on_complete(on_complete);
-        }
+        stream.on_cleanup = self.on_cleanup;
         stream
     }
 

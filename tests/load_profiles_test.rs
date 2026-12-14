@@ -189,9 +189,17 @@ async fn responses_rejects_explicit_non_developer_roles_for_deferred_tools() {
     assert_eq!(status, StatusCode::OK);
     for role in ["user", "assistant", "system"] {
         req["input"][1]["role"] = json!(role);
-        let (status, _, _) = request(&server, RESPONSES, 0, Some(&req)).await;
+        let (status, _, body) = request(&server, RESPONSES, 0, Some(&req)).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let body: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("additional_tools") && message.contains("developer"));
     }
+    let (_, _, stats) = request(&server, "/llmsim/stats", 0, None).await;
+    let stats: Value = serde_json::from_str(&stats).unwrap();
+    assert_eq!(stats["total_errors"], 3);
+    assert_eq!(stats["active_requests"], 0);
 }
 
 #[tokio::test]
@@ -203,6 +211,26 @@ async fn responses_includes_tool_schemas_in_the_context_limit() {
     req["model"] = json!("gpt-4o");
     // The function definition alone fills this model's 128k-token context.
     req["tools"][0]["parameters"]["description"] = json!("x".repeat(4 * 128_000));
+    let (status, _, wire) = request(&server, RESPONSES, 0, Some(&req)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(error["error"]["code"], "context_length_exceeded");
+}
+
+#[tokio::test]
+async fn responses_counts_replayed_searches_in_usage_and_the_context_limit() {
+    let server = router(
+        Config::from_toml("token_estimate = \"bytes\"\n[latency]\nprofile = \"instant\"").unwrap(),
+    );
+    let mut req = json!({"model": "gpt-4o", "input": [
+        {"role": "user", "content": "Search"},
+        {"type": "web_search_call", "id": "ws_1", "status": "completed",
+         "action": {"type": "search", "query": "x".repeat(800)}}
+    ]});
+    let (_, wire) = post(&server, RESPONSES, 0, &req).await;
+    let payload: Value = serde_json::from_str(&wire).unwrap();
+    assert!(payload["usage"]["input_tokens"].as_u64().unwrap() >= 200);
+    req["input"][1]["action"]["query"] = json!("x".repeat(4 * 128_000));
     let (status, _, wire) = request(&server, RESPONSES, 0, Some(&req)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let error: Value = serde_json::from_str(&wire).unwrap();
@@ -545,6 +573,24 @@ generator = "fixed:Done"
     assert!(first["cache_write_tokens"].as_u64().unwrap() > 0);
     assert_eq!(second["cached_tokens"], first["cache_write_tokens"]);
     assert_eq!(second["cache_write_tokens"], 0);
+}
+
+#[tokio::test]
+async fn responses_caches_repeated_tool_schemas_and_misses_when_they_change() {
+    let server = router(
+        Config::from_toml("token_estimate = \"bytes\"\n[latency]\nprofile = \"instant\"").unwrap(),
+    );
+    let mut req = json!({"model": "gpt-5.6", "input": "short", "tools": [
+        {"type": "function", "name": "lookup", "parameters": {"description": "x".repeat(4096)}}
+    ]});
+    for (name, expected_read) in [("lookup", 0), ("lookup", 1024), ("search", 0)] {
+        req["tools"][0]["name"] = json!(name);
+        let (_, body) = post(&server, RESPONSES, 0, &req).await;
+        let body: Value = serde_json::from_str(&body).unwrap();
+        let cache = &body["usage"]["input_tokens_details"];
+        assert_eq!(cache["cached_tokens"], expected_read);
+        assert_eq!(cache["cache_write_tokens"], 1024 - expected_read);
+    }
 }
 
 #[tokio::test]
@@ -1027,4 +1073,30 @@ async fn anthropic_accounts_for_completion_only_on_message_stop() {
     check_stream_accounting(MESSAGES, req.clone(), None).await;
     req["messages"][0]["content"] = json!(MARKED);
     check_stream_accounting(MESSAGES, req, Some(2)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn non_streaming_chat_paces_visible_tokens_and_bills_hidden_reasoning() {
+    let server = router(config(
+        "[model_profiles.gpt-5]\nttft_ms = 50\ntokens_per_second = 100\noutput_tokens = 64",
+    ));
+    let req = json!({
+        "model": "gpt-5", "reasoning_effort": "medium",
+        "messages": [{"role": "user", "content": "Hello"}]
+    });
+    let start = tokio::time::Instant::now();
+    let (_, wire) = post(&server, CHAT, 0, &req).await;
+    let reply: Value = serde_json::from_str(&wire).unwrap();
+    let text = reply["choices"][0]["message"]["content"].as_str().unwrap();
+    let visible = count_tokens_default(text).unwrap() as u64;
+    let usage = &reply["usage"];
+    let hidden = usage["completion_tokens_details"]["reasoning_tokens"]
+        .as_u64()
+        .unwrap();
+    assert!(visible > 0 && hidden > 0);
+    assert_eq!(usage["completion_tokens"], visible + hidden);
+    assert_eq!(
+        start.elapsed(),
+        std::time::Duration::from_millis(50 + 10 * visible)
+    );
 }

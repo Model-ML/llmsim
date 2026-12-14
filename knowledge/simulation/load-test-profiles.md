@@ -41,7 +41,7 @@ arguments using the shared JSON Schema generator, and record a text
 substitution when no eligible tool is offered. Render normal terminal usage
 in the provider's wire format. In Responses, include functions declared
 by developer `additional_tools` history in the available tool set. Reject
-an explicit non-developer role. Permit the offered activation helper for an
+an explicit non-developer role with a structured Responses error. Permit the offered activation helper for an
 allowed deferred target, including when the allowlist is empty.
 
 **R3**. Resolve optional glob-based model profiles for TTFT, output rate,
@@ -65,7 +65,9 @@ tokenizer as the default. Usage includes available cache read and write
 fields and accounts for the completed output. Track active HTTP generation
 through the handler and body lifetime so a disconnect releases the request.
 Credit completed output and rate samples only when emitting the terminal
-event. Use the same Responses prompt count for validation and usage. Exclude
+event. Use the same Responses prompt count for validation and usage,
+including replayed searches and tool results. Key cache prefixes on offered
+tool schemas before the conversation. Exclude
 hidden reasoning from post-TTFT pacing in ordinary OpenAI text generation.
 
 See the [operator guide](../../docs/load-test-profiles.md) for configuration,
