@@ -81,7 +81,7 @@ jobs:
           if [ "$RUNNER_OS" = "Windows" ]; then . .venv/Scripts/activate; else . .venv/bin/activate; fi
           pip install maturin
           maturin build --out dist
-          pip install --find-links dist llmsim
+          pip install dist/*.whl
           pip install pytest pytest-timeout openai anthropic
 
       - name: Test
