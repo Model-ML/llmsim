@@ -8,7 +8,7 @@ RUST_LOG=warn llmsim serve --config examples/load-test-profile.toml
 
 ## Inline turn shapes
 
-Put a marker anywhere in the text of the first user message, such as
+By default, put a marker anywhere in the text of the first user message, such as
 `Find the record [[llmsim:s=t2,t1,o300 seed=42]] and summarize it.` The
 comma-separated shape has zero or more `tN` steps followed by one `oN` step.
 This example requests two parallel calls on the first request, one call on
@@ -21,8 +21,15 @@ Responses counts a group of assistant `function_call` items as one round,
 Anthropic counts an assistant message containing `tool_use` blocks, and
 Chat Completions counts an assistant message with `tool_calls`. Replay the
 matching results as `function_call_output`, `tool_result`, or tool-role
-messages, respectively. Later user messages can add context without moving
-the marker. Requests after the last tool round return the final text again.
+messages, respectively. By default, later user messages can add context
+without moving a v1 marker. Requests after the last tool round return the
+final text again.
+
+For reused threads or seeded history, set `shape_latest_user = true` under
+`[response]`. Both v1 and v2 then use the last complete marker in the most
+recent marked user message. Tool rounds before that message do not count.
+Unclosed excerpts are ignored. A complete but invalid selected marker is an
+error. Without this setting v2 already selects the latest v2 marker.
 
 The marker and seed identify a session. A session and step select the same
 function names, call IDs, arguments, and final text on each replica. Calls
@@ -42,8 +49,12 @@ set `[response].shape_auxiliary_user_prompt` to distinctive text in its
 final user message. Day-profile v2 markers use the latest user message
 containing a complete marker. An unclosed marker in a history excerpt is
 ignored. A closed marker with invalid syntax or counts is rejected.
-Day-profile playback reads function declarations from Responses `additional_tools`
-developer history, including declarations after toolkit activation.
+Day-profile playback reads Responses `additional_tools` declarations after
+toolkit activation. A supplied role must be `developer`. Omitting the role
+retains the implicit developer declaration. For permitted deferred targets
+(`exec_command` and `url_scraper`), an offered `activate_toolkit` helper can
+run without its own allowlist entry. Activation does not advance the scripted
+round or its fault key.
 `shape_tool_calls_by_name` counts emitted tools on completed inline streams. `GET /llmsim/stats` reports `main_loop_requests` and
 `auxiliary_requests` for generation requests classified by this rule.
 `auxiliary_requests_by_model_and_purpose` breaks down the same auxiliary
@@ -85,13 +96,20 @@ scenarios can also override pacing.
 
 For each observed model with a profile, `GET /llmsim/stats` reports
 `configured_tokens_per_second`, `achieved_tokens_per_second`,
-`completed_streams`, and `output_tokens` in `model_output_rates`. The
+`completed_streams`, `generation_seconds` and `output_tokens` in `model_output_rates`. The
 achieved rate is the sum of measured output tokens divided by the sum of
 their generation durations. It measures server-paced output after TTFT and
 excludes hidden reasoning, interrupted streams, and scenario steps with
 their own rate, speed multiplier, or stall. An achieved rate is `null`
-until a sample completes. For a 5% drift tolerance compare
-`abs(achieved / configured - 1)` with `0.05`.
+until a sample completes. LLMSim counts a stream when the server emits its terminal
+event. An earlier disconnect releases the active request and contributes
+neither completed output nor a rate sample.
+
+To check one run, take snapshots before traffic and after drain. Require
+matching `instance_id` values and a positive increase in completed streams.
+For each sampled model divide the increase in `output_tokens` by the increase
+in `generation_seconds`. The latter sums durations across concurrent streams.
+For a 5% tolerance compare `abs(interval_rate / configured - 1)` with `0.05`.
 
 Set the top-level `token_estimate = "bytes"` to estimate prompt text at one
 token per four UTF-8 bytes. Request framing and supported input-image
@@ -100,13 +118,17 @@ input validation, usage, prompt caching, and prefill on the three generation
 endpoints, and for Anthropic's count-tokens endpoint. Output usage is counted
 separately. OpenAI reports cached reads in input token details and estimates
 writes for GPT-5.6 and later at the simulator's existing implicit prefix
-boundaries. Responses includes reasoning in total output tokens. Anthropic
+boundaries. Responses checks the context limit using the same prompt estimate
+as usage, including tool definitions and replayed outputs. Ordinary Responses
+and Chat Completions include hidden reasoning in billed output, and apply
+post-TTFT pacing to visible tokens in both streaming and non-streaming modes.
+Inline shapes give a single output budget and simulate no hidden reasoning. Anthropic
 reports cache reads and writes separately from uncached input tokens.
 
 ## Seeded faults and logging
 
 Set `[errors].seed` to reproduce configured fault draws across replicas.
-The draw uses the run seed, session, step, and zero-based
+The draw uses the run seed, the same session and step as inline playback, and zero-based
 `x-stainless-retry-count` header. A missing or invalid header means attempt
 zero. Unmarked requests use a hash of the first user text for their session.
 Named scenarios use their existing step identity and the same retry header

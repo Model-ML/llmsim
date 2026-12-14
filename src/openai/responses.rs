@@ -136,6 +136,11 @@ impl<'de> serde::Deserialize<'de> for InputItem {
                     .ok_or_else(|| serde::de::Error::missing_field("reasoning"))?,
             }),
             Some("additional_tools") => {
+                if obj.get("role").is_some_and(|role| role != "developer") {
+                    return Err(serde::de::Error::custom(
+                        "additional_tools requires the developer role",
+                    ));
+                }
                 let tools = obj
                     .get("tools")
                     .ok_or_else(|| serde::de::Error::missing_field("tools"))?;

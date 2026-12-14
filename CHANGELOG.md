@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Inline playback and seeded retries share a turn and step. Enable `response.shape_latest_user` for v1 follow-ups.
+- HTTP stream completion and pacing counters exclude interruptions. Chat Completions records inline tools and tokens. Each simulator instance reports cumulative pacing time per model.
+- Responses counts tool schemas toward the context limit and checks declaration roles. Profiled Chat Completions uses visible output for non-streaming delays.
 - Responses accepts replayed assistant output parts and tool-result content lists.
 - Responses and Anthropic report cache details and completed output usage during playback.
 - Server logging honors `RUST_LOG`.

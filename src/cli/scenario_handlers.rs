@@ -12,9 +12,7 @@
 // - An Anthropic user message carrying `tool_result` blocks is tool output;
 //   only its text blocks (if any) count as a new user message.
 
-use super::handlers::{
-    responses_cache_usage, responses_prompt_tokens, sim_error_to_responses_api_response,
-};
+use super::handlers::{responses_cache_usage, sim_error_to_responses_api_response};
 use super::load_profile::Attempt;
 use super::state::AppState;
 use crate::anthropic::{
@@ -360,6 +358,26 @@ fn cut_body() -> Response {
         .unwrap()
 }
 
+pub(super) fn on_step_completed(
+    state: &AppState,
+    request_start: Instant,
+    input_tokens: u32,
+    output_tokens: u32,
+    inline_calls: Option<&[SimToolCall]>,
+) -> impl FnOnce() + Send + 'static {
+    let stats = state.stats.clone();
+    let shape = inline_calls.map(|calls| {
+        let names: Vec<_> = calls.iter().map(|call| call.name.clone()).collect();
+        (state.load_stats.clone(), names)
+    });
+    move || {
+        stats.record_completed(request_start.elapsed(), input_tokens, output_tokens);
+        if let Some((load_stats, names)) = shape {
+            load_stats.record_shape_output(&names, output_tokens as usize);
+        }
+    }
+}
+
 /// Shared tail: stream through `frames`, or wait and return `body`.
 #[allow(clippy::too_many_arguments)]
 async fn deliver<F: StepFrames>(
@@ -372,25 +390,15 @@ async fn deliver<F: StepFrames>(
     inline: bool,
     body: impl FnOnce(Play) -> Response,
 ) -> Response {
-    let output_tokens = play.output_tokens() as u32;
-    let shape_calls = inline.then(|| {
-        play.calls
-            .iter()
-            .map(|call| call.name.clone())
-            .collect::<Vec<_>>()
-    });
+    let on_complete = on_step_completed(
+        state,
+        request_start,
+        input_tokens,
+        play.output_tokens() as u32,
+        inline.then_some(&play.calls),
+    );
     if stream {
-        let stats = state.stats.clone();
         let cut_stats = state.stats.clone();
-        let inline_state = inline.then(|| state.clone());
-        let on_complete: Callback = Box::new(move || {
-            stats.record_completed(request_start.elapsed(), input_tokens, output_tokens);
-            if let (Some(state), Some(calls)) = (inline_state, shape_calls) {
-                state
-                    .load_stats
-                    .record_shape_output(&calls, output_tokens as usize);
-            }
-        });
         let on_cut: Callback = Box::new(move || cut_stats.record_failed(0));
         return sse(profiled_frames(
             frames,
@@ -398,7 +406,7 @@ async fn deliver<F: StepFrames>(
             play.text.as_deref().unwrap_or(""),
             play.pacing.clone(),
             play.cut,
-            (Some(on_complete), Some(on_cut)),
+            (Some(Box::new(on_complete)), Some(on_cut)),
             play.output_pacer.map(|pacer| (pacer, play.tool_tokens)),
         ));
     }
@@ -409,14 +417,7 @@ async fn deliver<F: StepFrames>(
         return cut_body();
     }
     tokio::time::sleep(play.pacing.total(tokens)).await;
-    state
-        .stats
-        .record_completed(request_start.elapsed(), input_tokens, output_tokens);
-    if let Some(calls) = shape_calls {
-        state
-            .load_stats
-            .record_shape_output(&calls, output_tokens as usize);
-    }
+    on_complete();
     body(play)
 }
 
@@ -537,6 +538,7 @@ pub(super) fn resolve_http(
             messages,
             tools,
             &state.config.response.shape_tool_allowlist,
+            state.config.response.shape_latest_user,
             output_cap,
             state.config.response.target_tokens,
         )
@@ -584,6 +586,7 @@ pub(super) async fn responses(
     request_start: Instant,
     step: SelectedStep,
     retry: Attempt,
+    input_tokens: usize,
 ) -> Response {
     let SelectedStep {
         resolution,
@@ -608,12 +611,6 @@ pub(super) async fn responses(
     if substituted {
         state.load_stats.substituted();
     }
-    let input_tokens = responses_prompt_tokens(
-        state.config.token_estimate,
-        &request.input,
-        &request.instructions,
-        request.tools.as_deref(),
-    );
     let cache = responses_cache_usage(
         state,
         &request.model,

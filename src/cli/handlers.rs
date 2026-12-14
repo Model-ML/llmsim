@@ -63,7 +63,7 @@ pub(crate) struct ResponseGenerationParams<'a> {
     pub max_output_tokens: Option<u32>,
     pub reasoning: &'a Option<ReasoningConfig>,
     pub text: &'a Option<serde_json::Value>,
-    pub tools: Option<&'a [crate::openai::ResponsesTool]>,
+    pub prompt: ResponsesPrompt,
     pub http: bool,
 }
 
@@ -80,8 +80,7 @@ pub(crate) fn generate_responses_result(
         state.config.latency_for_model(params.model)
     };
 
-    // Extract text from input
-    let input_text = extract_input_text(params.input, params.instructions);
+    let input_text = &params.prompt.text;
 
     // Scripted mode: take the next turn and reduce it to a text body.
     // (Tool calls in streaming Responses API aren't implemented in v1;
@@ -130,7 +129,7 @@ pub(crate) fn generate_responses_result(
         // Create a minimal ChatCompletionRequest for the generator
         let chat_request = crate::openai::ChatCompletionRequest {
             model: params.model.to_string(),
-            messages: vec![crate::openai::Message::user(&input_text)],
+            messages: vec![crate::openai::Message::user(input_text)],
             temperature: params.temperature,
             top_p: params.top_p,
             n: None,
@@ -156,12 +155,7 @@ pub(crate) fn generate_responses_result(
             })
     };
 
-    let input_tokens = responses_prompt_tokens_from_text(
-        state.config.token_estimate,
-        &input_text,
-        params.input,
-        params.tools,
-    );
+    let input_tokens = params.prompt.tokens;
     let output_tokens =
         crate::count_tokens_default(&content).unwrap_or(content.split_whitespace().count());
     let cache = responses_cache_usage(
@@ -419,7 +413,7 @@ pub async fn chat_completions(
         // Non-streaming response - simulate time to generate
         let delay = state
             .config
-            .response_delay(&request.model, &latency, completion_tokens);
+            .response_delay(&request.model, &latency, visible_tokens);
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
@@ -632,9 +626,14 @@ async fn handle_scenario_chat_completions(
     let pacing = Pacing::new(resolution.timing.clone(), latency);
 
     if request.stream {
-        let stats = state.stats.clone();
         let cut_stats = state.stats.clone();
-        let (prompt_tok, completion_tok) = (usage.prompt_tokens, usage.completion_tokens);
+        let on_complete = scenario_handlers::on_step_completed(
+            &state,
+            request_start,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            inline.then_some(&tool_calls),
+        );
         let stream =
             ScenarioChatStream::new(&request.model, text.unwrap_or_default(), tool_calls, pacing)
                 .with_output_pacer(state.scenario_pacer(
@@ -645,9 +644,7 @@ async fn handle_scenario_chat_completions(
                 .with_reasoning(resolution.reasoning.clone())
                 .with_cut_after(cut_after_tokens)
                 .with_usage(usage)
-                .with_on_complete(move || {
-                    stats.record_completed(request_start.elapsed(), prompt_tok, completion_tok);
-                })
+                .with_on_complete(on_complete)
                 .with_on_cut(move || cut_stats.record_failed(0));
 
         let response = Response::builder()
@@ -708,6 +705,7 @@ async fn handle_scripted_responses_api(
     request: ResponsesRequest,
     request_start: Instant,
     script: Arc<crate::script::Script>,
+    input_tokens: usize,
 ) -> Response {
     let turn_index = script.cursor();
     let next = script.next_turn();
@@ -733,12 +731,6 @@ async fn handle_scripted_responses_api(
         }
     };
 
-    let input_tokens = responses_prompt_tokens(
-        state.config.token_estimate,
-        &request.input,
-        &request.instructions,
-        request.tools.as_deref(),
-    );
     let cache = responses_cache_usage(
         &state,
         &request.model,
@@ -884,6 +876,7 @@ pub async fn get_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     struct Snapshot {
         #[serde(flatten)]
         base: crate::stats::StatsSnapshot,
+        instance_id: String,
         main_loop_requests: u64,
         auxiliary_requests: u64,
         auxiliary_requests_by_model_and_purpose: super::load_profile::AuxiliaryCounts,
@@ -902,6 +895,7 @@ pub async fn get_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse 
     let auxiliary_counts = state.load_stats.auxiliary_counts();
     Json(Snapshot {
         base,
+        instance_id: state.instance_id.clone(),
         main_loop_requests: state
             .load_stats
             .main_loop_requests
@@ -1241,17 +1235,17 @@ pub async fn create_response(
     }
 
     // Reject requests over the model's context window or output cap.
-    let input_estimate = serde_json::to_string(&request.input).unwrap_or_default();
-    let input_estimate = state.config.token_estimate.count(&input_estimate)
-        + request
-            .instructions
-            .as_deref()
-            .map_or(0, |i| state.config.token_estimate.count(i));
+    let prompt = responses_prompt(
+        state.config.token_estimate,
+        &request.input,
+        &request.instructions,
+        request.tools.as_deref(),
+    );
     if let Err(v) = super::validation::check(
         &state.config.validation,
         &request.model,
         super::validation::openai_limits(&request.model),
-        input_estimate,
+        prompt.tokens,
         request.max_output_tokens,
     ) {
         state.stats.record_failed(v_status(&v));
@@ -1274,9 +1268,15 @@ pub async fn create_response(
         super::load_profile::response_schema_name(request.text.as_ref()),
     ) {
         Ok(Some(step)) => {
-            return Ok(
-                scenario_handlers::responses(&state, &request, request_start, step, retry).await,
-            );
+            return Ok(scenario_handlers::responses(
+                &state,
+                &request,
+                request_start,
+                step,
+                retry,
+                prompt.tokens,
+            )
+            .await);
         }
         Ok(None) => {}
         Err(error) => return Ok(sim_error_to_responses_api_response(&error)),
@@ -1287,7 +1287,14 @@ pub async fn create_response(
     // by generate_responses_result (text + error turns only).
     if let Some(script) = state.script.clone() {
         if !request.stream {
-            return Ok(handle_scripted_responses_api(state, request, request_start, script).await);
+            return Ok(handle_scripted_responses_api(
+                state,
+                request,
+                request_start,
+                script,
+                prompt.tokens,
+            )
+            .await);
         }
     }
 
@@ -1303,7 +1310,7 @@ pub async fn create_response(
             max_output_tokens: request.max_output_tokens,
             reasoning: &request.reasoning,
             text: &request.text,
-            tools: request.tools.as_deref(),
+            prompt,
             http: true,
         },
     );
@@ -1315,13 +1322,16 @@ pub async fn create_response(
         let input_tok = result.usage.input_tokens;
         let output_tok = result.usage.output_tokens;
 
+        let store = state.stored_responses.on_completed(&request);
         let mut builder = ResponsesTokenStreamBuilder::new(&request.model, result.content)
             .latency(result.latency)
             .usage(result.usage)
-            .on_response_completed(state.stored_responses.on_completed(&request))
-            .on_complete(move || {
+            .on_response_completed(Some(Box::new(move |response| {
+                if let Some(store) = store {
+                    store(response);
+                }
                 stats.record_completed(request_start.elapsed(), input_tok, output_tok);
-            });
+            })));
 
         if result.reasoning_tokens > 0 {
             builder = builder.reasoning(result.reasoning_summary);
@@ -1549,23 +1559,20 @@ pub async fn create_image(
     }
 }
 
-pub(super) fn responses_prompt_tokens(
+pub(crate) struct ResponsesPrompt {
+    text: String,
+    tokens: usize,
+}
+
+pub(super) fn responses_prompt(
     estimate: TokenEstimate,
     input: &ResponsesInput,
     instructions: &Option<String>,
     tools: Option<&[crate::openai::ResponsesTool]>,
-) -> usize {
-    let text = extract_input_text(input, instructions);
-    responses_prompt_tokens_from_text(estimate, &text, input, tools)
-}
-
-fn responses_prompt_tokens_from_text(
-    estimate: TokenEstimate,
-    text: &str,
-    input: &ResponsesInput,
-    tools: Option<&[crate::openai::ResponsesTool]>,
-) -> usize {
+) -> ResponsesPrompt {
     use crate::openai::ContentPart;
+
+    let text = extract_input_text(input, instructions);
     let replay_tokens: usize = match input {
         ResponsesInput::Text(_) => 0,
         ResponsesInput::Items(items) => items
@@ -1587,12 +1594,13 @@ fn responses_prompt_tokens_from_text(
             })
             .sum(),
     };
-    estimate.count(text)
+    let tokens = estimate.count(&text)
         + replay_tokens
         + count_responses_input_image_tokens(input)
         + tools.filter(|tools| !tools.is_empty()).map_or(0, |tools| {
             estimate.count(&serde_json::to_string(tools).unwrap_or_default())
-        })
+        });
+    ResponsesPrompt { text, tokens }
 }
 
 pub(super) fn responses_cache_usage(

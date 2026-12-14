@@ -45,6 +45,7 @@ pub(crate) struct StreamPacer {
     tokens: u64,
     tps: f64,
     start: Option<tokio::time::Instant>,
+    elapsed: Duration,
     fraction: f64,
     complete: Box<dyn FnOnce(u64, Duration) + Send>,
 }
@@ -60,6 +61,7 @@ impl StreamPacer {
             tokens,
             tps,
             start: None,
+            elapsed: Duration::ZERO,
             fraction: 0.0,
             complete: Box::new(complete),
         }
@@ -70,14 +72,15 @@ impl StreamPacer {
         self.fraction += fraction;
         let delay = Duration::from_secs_f64((self.tokens as f64 / self.tps) * self.fraction);
         tokio::time::sleep_until(start + delay).await;
+        // Polling a closing frame can be delayed after the last paced output.
+        self.elapsed = start.elapsed();
     }
+}
 
-    pub(crate) fn finish(self) {
-        if let Some(start) = self.start {
-            if self.tokens > 0 {
-                (self.complete)(self.tokens, start.elapsed());
-            }
-        }
+/// Commit the measured rate only when yielding the terminal frame.
+pub(crate) fn finish_pacing(pacer: Option<StreamPacer>) {
+    if let Some(pacer) = pacer.filter(|p| p.tokens > 0 && p.start.is_some()) {
+        (pacer.complete)(pacer.tokens, pacer.elapsed);
     }
 }
 

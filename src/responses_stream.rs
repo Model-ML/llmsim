@@ -2,7 +2,7 @@
 // Implements streaming for the OpenAI Responses API format.
 
 use crate::ids::{prefixed_id, unix_timestamp};
-use crate::latency::{pace_chunk, LatencyProfile, StreamPacer};
+use crate::latency::{finish_pacing, pace_chunk, LatencyProfile, StreamPacer};
 use crate::openai::{
     ItemStatus, OutputContentPart, OutputItem, OutputRole, OutputTokensDetails, ReasoningSummary,
     ResponseStatus, ResponsesResponse, ResponsesStreamEvent, ResponsesUsage,
@@ -59,9 +59,10 @@ pub struct ResponsesTokenStream {
     include_reasoning: bool,
     /// Optional reasoning summary text to stream
     reasoning_summary: Option<String>,
-    /// Callback to invoke when stream completes
     output_pacer: Option<StreamPacer>,
+    /// Cleanup callback, also invoked if a polled stream drops early.
     on_complete: Option<OnCompleteCallback>,
+    /// Success callback, invoked only for the response.completed event.
     on_response_completed: Option<ResponseCompleted>,
 }
 
@@ -88,6 +89,7 @@ impl ResponsesTokenStream {
         }
     }
 
+    /// Run cleanup once a polled stream ends or is dropped early.
     pub fn with_on_complete<F>(mut self, callback: F) -> Self
     where
         F: FnOnce() + Send + 'static,
@@ -292,9 +294,6 @@ impl ResponsesTokenStream {
                 );
                 seq += 1;
             }
-            if let Some(pacer) = output_pacer {
-                pacer.finish();
-            }
 
             // response.output_text.done event
             yield ResponsesStreamEvent::output_text_done(message_output_index, 0, &message_id, &content, seq);
@@ -332,6 +331,7 @@ impl ResponsesTokenStream {
                 error: None,
                 metadata: None,
             };
+            finish_pacing(output_pacer);
             if let Some(callback) = on_response_completed {
                 callback(&final_response);
             }
@@ -396,7 +396,7 @@ impl ResponsesTokenStreamBuilder {
         self
     }
 
-    /// Set a callback to be invoked when the stream completes
+    /// Run cleanup once a polled stream ends or is dropped early.
     pub fn on_complete<F>(mut self, callback: F) -> Self
     where
         F: FnOnce() + Send + 'static,

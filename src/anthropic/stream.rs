@@ -19,7 +19,7 @@
 
 use super::types::Usage;
 use crate::ids::prefixed_compact_id;
-use crate::latency::{pace_chunk, LatencyProfile, StreamPacer};
+use crate::latency::{finish_pacing, pace_chunk, LatencyProfile, StreamPacer};
 use async_stream::stream;
 use futures_core::Stream;
 use serde_json::json;
@@ -315,9 +315,6 @@ impl MessagesTokenStream {
                     &json!({"type": "content_block_stop", "index": index}),
                 );
             }
-            if let Some(pacer) = output_pacer {
-                pacer.finish();
-            }
 
             // 6. message_delta with final stop_reason + cumulative output usage.
             let message_delta = json!({
@@ -331,11 +328,11 @@ impl MessagesTokenStream {
             yield format_event("message_delta", &message_delta);
 
             // 7. message_stop (terminal — no [DONE] sentinel).
-            yield format_event("message_stop", &json!({"type": "message_stop"}));
-
+            finish_pacing(output_pacer);
             if let Some(callback) = on_complete {
                 callback();
             }
+            yield format_event("message_stop", &json!({"type": "message_stop"}));
         })
     }
 }

@@ -332,7 +332,7 @@ impl StepFrames for ResponsesFrames {
         out
     }
 
-    fn close(&mut self) -> Vec<String> {
+    fn finish_items(&mut self) -> Vec<String> {
         let mut out = Vec::new();
         self.end_phase(&mut out);
         for (i, call) in std::mem::take(&mut self.calls).iter().enumerate() {
@@ -363,6 +363,13 @@ impl StepFrames for ResponsesFrames {
             out.push(ResponsesStreamEvent::output_item_done(idx, &item, seq));
             self.output.push(item);
         }
+        out
+    }
+
+    fn close(&mut self) -> Vec<String> {
+        // Direct callers still get all closing frames. The paced stream
+        // drains the items first so storing the response waits for its terminal frame.
+        let mut out = self.finish_items();
         let done = responses_body(
             self.id.clone(),
             &self.model,

@@ -3,7 +3,7 @@
 use super::{AppState, Config, ConfigError};
 use crate::errors::{ErrorInjector, SimulatedError};
 use crate::latency::{LatencyProfile, StreamPacer};
-use crate::scenario::{self, ConversationMessage, MessageRole, Resolution, ValueRange};
+use crate::scenario::{self, ConversationMessage, Resolution, ValueRange};
 use axum::http::HeaderMap;
 use axum::response::Response;
 use serde::{Deserialize, Serialize};
@@ -235,14 +235,12 @@ impl Attempt {
             .and_then(|value| value.to_str().ok()?.parse().ok())
             .unwrap_or(0);
         let fault_key = config.errors.seed.map(|run_seed| {
-            let user = messages.iter().position(|m| m.role == MessageRole::User);
-            let text = user.map_or("", |i| messages[i].text.as_str());
-            let session = scenario::turn_shape_payload(text).map_or_else(
-                || crate::schema_fake::seed_from(text.as_bytes()),
-                |(payload, seed)| scenario::turn_shape_session(payload, seed),
-            );
-            let step = scenario::tool_rounds(&messages[user.map_or(0, |i| i + 1)..]);
-            scenario::fault_seed(run_seed, session, step, index)
+            scenario::request_fault_seed(
+                run_seed,
+                messages,
+                config.response.shape_latest_user,
+                index,
+            )
         });
         Self {
             index,
@@ -336,6 +334,7 @@ pub(super) struct ModelRate {
     achieved_tokens_per_second: Option<f64>,
     completed_streams: u64,
     output_tokens: u64,
+    generation_seconds: f64,
 }
 
 impl LoadStats {
@@ -392,6 +391,7 @@ impl LoadStats {
                     achieved_tokens_per_second,
                     completed_streams: sample.map_or(0, |s| s.streams),
                     output_tokens: sample.map_or(0, |s| s.tokens),
+                    generation_seconds: sample.map_or(0.0, |s| s.duration.as_secs_f64()),
                 };
                 Some((model, rate))
             })
@@ -430,8 +430,47 @@ impl LoadStats {
 }
 
 #[cfg(test)]
-mod schema_timing_tests {
+mod tests {
     use super::*;
+    use crate::scenario::MessageRole;
+
+    #[test]
+    fn inline_replay_faults_follow_the_selected_turn_and_scripted_round() {
+        for (latest_user, marker) in [
+            (false, "[[llmsim:s=v2,te1@20,o8 seed=2]]"),
+            (true, "[[llmsim:s=t1,o8 seed=2]]"),
+        ] {
+            let config = Config::from_toml(&format!(
+                "[errors]\nseed = 42\n[response]\nshape_latest_user = {latest_user}"
+            ))
+            .unwrap();
+            let key = |messages: &[ConversationMessage]| {
+                Attempt::new(&config, &HeaderMap::new(), messages)
+                    .fault_key
+                    .unwrap()
+            };
+            let user = |text: &str| ConversationMessage::new(MessageRole::User, text);
+            let call = |id: &str| {
+                ConversationMessage::new(MessageRole::Assistant, "")
+                    .with_tool_call_ids([id.to_string()])
+            };
+            let first = key(&[user(marker)]);
+            assert_ne!(first, key(&[user(&marker.replace("seed=2", "seed=3"))]));
+            let mut history = vec![
+                user("[[llmsim:s=v2,o8 seed=1]]"),
+                call("previous"),
+                user(marker),
+                user("Excerpt [[llmsim:s=v2,te1@..."),
+            ];
+            if marker.starts_with("[[llmsim:s=v2,") {
+                history.push(call("call_replay_activate_example_code_execution"));
+            }
+            assert_eq!(key(&history), first);
+            history.push(call("current"));
+            assert_ne!(key(&history), first);
+            assert_eq!(key(&history), key(&[user(marker), call("current")]));
+        }
+    }
 
     #[test]
     fn schema_timing_matches_model_and_name_and_caps_the_duration() {

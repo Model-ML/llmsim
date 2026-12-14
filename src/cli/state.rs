@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 pub struct AppState {
     pub config: Config,
     pub stats: SharedStats,
+    pub(super) instance_id: String,
     pub(super) load_stats: Arc<super::load_profile::LoadStats>,
     /// Optional scripted-response source. When set, handlers replay
     /// scripted turns instead of using the configured generator.
@@ -49,6 +50,7 @@ impl AppState {
             prompt_cache: Arc::new(PromptCache::default()),
             config,
             stats,
+            instance_id: crate::ids::prefixed_compact_id("llmsim_"),
             load_stats: Arc::default(),
             script: None,
             scenarios: None,

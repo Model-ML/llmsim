@@ -5,7 +5,7 @@
 // dedicated builder so we can keep the simple path simple.
 
 use crate::ids::{prefixed_id, unix_timestamp};
-use crate::latency::{pace_chunk, LatencyProfile, StreamPacer};
+use crate::latency::{finish_pacing, pace_chunk, LatencyProfile, StreamPacer};
 use crate::openai::{
     ChatCompletionChunk, ChunkChoice, ChunkDelta, ChunkFunctionCall, ChunkToolCall, Role, Usage,
 };
@@ -140,9 +140,6 @@ impl ScriptedChatStream {
                 yield format_sse(&announce);
                 yield format_sse(&args_chunk);
             }
-            if let Some(pacer) = output_pacer {
-                pacer.finish();
-            }
 
             // Finish chunk.
             let finish_reason = if has_tool_calls { "tool_calls" } else { "stop" };
@@ -153,11 +150,11 @@ impl ScriptedChatStream {
             }
             yield format_sse(&finish_chunk);
 
-            yield "data: [DONE]\n\n".to_string();
-
+            finish_pacing(output_pacer);
             if let Some(cb) = on_complete {
                 cb();
             }
+            yield "data: [DONE]\n\n".to_string();
         })
     }
 }

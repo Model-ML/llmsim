@@ -177,6 +177,39 @@ async fn responses_accepts_agent_replay_and_runs_two_parallel_rounds_then_text()
 }
 
 #[tokio::test]
+async fn responses_rejects_explicit_non_developer_roles_for_deferred_tools() {
+    let server = router(config(""));
+    let mut req = responses_request(&[
+        json!({"role": "user", "content": MARKED}),
+        json!({"type": "additional_tools", "tools": [
+            {"type": "function", "name": "additional"}
+        ]}),
+    ]);
+    let (status, _, _) = request(&server, RESPONSES, 0, Some(&req)).await;
+    assert_eq!(status, StatusCode::OK);
+    for role in ["user", "assistant", "system"] {
+        req["input"][1]["role"] = json!(role);
+        let (status, _, _) = request(&server, RESPONSES, 0, Some(&req)).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    }
+}
+
+#[tokio::test]
+async fn responses_includes_tool_schemas_in_the_context_limit() {
+    let server = router(
+        Config::from_toml("token_estimate = \"bytes\"\n[latency]\nprofile = \"instant\"").unwrap(),
+    );
+    let mut req = responses_request(&[json!({"role": "user", "content": MARKED})]);
+    req["model"] = json!("gpt-4o");
+    // The function definition alone fills this model's 128k-token context.
+    req["tools"][0]["parameters"]["description"] = json!("x".repeat(4 * 128_000));
+    let (status, _, wire) = request(&server, RESPONSES, 0, Some(&req)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(error["error"]["code"], "context_length_exceeded");
+}
+
+#[tokio::test]
 async fn responses_accepts_plain_replay_without_a_marker() {
     let server = router(config(""));
     let input = [
@@ -270,6 +303,47 @@ async fn anthropic_replays_tool_blocks_and_reports_cache_and_output_usage() {
                 .map(|e| e["delta"]["text"].as_str().unwrap())
                 .collect();
             assert_eq!(count_tokens_default(&text).unwrap(), 24);
+        }
+    }
+}
+
+#[tokio::test]
+async fn latest_user_replays_legacy_follow_up_shapes_on_new_and_existing_threads() {
+    let server = router(config("[response]\nshape_latest_user = true"));
+    for mut input in [
+        vec![],
+        vec![
+            json!({"role": "user", "content": "Previous request"}),
+            json!({"type": "function_call", "call_id": "earlier", "name": "lookup", "arguments": r#"{"key":"record"}"#}),
+            json!({"type": "function_call_output", "call_id": "earlier", "output": "found"}),
+            json!({"role": "assistant", "content": "Previous answer"}),
+        ],
+    ] {
+        input.push(json!({"role": "user", "content": "[[llmsim:s=o120 seed=42]]"}));
+        let (headers, wire) = post(&server, RESPONSES, 0, &responses_request(&input)).await;
+        assert_eq!(headers["x-llmsim-step"], "0");
+        let first = events(&wire);
+        assert_eq!(completed(&first)["usage"]["output_tokens"], 120);
+        input.push(completed(&first)["output"][0].clone());
+
+        input.push(json!({"role": "user", "content": "[[llmsim:s=t2,t1,o405 seed=43]]"}));
+        for (step, count) in [2, 1, 0].into_iter().enumerate() {
+            let (headers, wire) = post(&server, RESPONSES, 0, &responses_request(&input)).await;
+            assert_eq!(headers["x-llmsim-step"].to_str().unwrap(), step.to_string());
+            let items = events(&wire);
+            let result = completed(&items);
+            let output = result["output"].as_array().unwrap();
+            if count == 0 {
+                assert_eq!(output[0]["type"], "message");
+                assert_eq!(result["usage"]["output_tokens"], 405);
+            } else {
+                assert_eq!(output.len(), count);
+                input.extend(output.iter().cloned());
+                for call in output {
+                    assert_eq!(call["type"], "function_call");
+                    input.push(json!({"type": "function_call_output", "call_id": call["call_id"], "output": "found"}));
+                }
+            }
         }
     }
 }
@@ -416,11 +490,20 @@ output_tokens = 60
     let (_, _, stats) = request(&server, "/llmsim/stats", 0, None).await;
     let stats: Value = serde_json::from_str(&stats).unwrap();
     let rate = &stats["model_output_rates"]["gpt-4o"];
+    let id = stats["instance_id"].as_str().unwrap();
+    assert!(!id.is_empty());
+    let other = router(Config::default());
+    let (_, _, other_stats) = request(&other, "/llmsim/stats", 0, None).await;
+    assert_ne!(
+        serde_json::from_str::<Value>(&other_stats).unwrap()["instance_id"],
+        id
+    );
     assert_eq!(rate["configured_tokens_per_second"], 240.0);
     assert_eq!(rate["completed_streams"], 1);
     assert_eq!(rate["output_tokens"], usage["output_tokens"]);
     let achieved = rate["achieved_tokens_per_second"].as_f64().unwrap();
     assert!(achieved > 0.0 && achieved <= 250.0, "{achieved}");
+    assert!((achieved * rate["generation_seconds"].as_f64().unwrap() - 60.0).abs() < 1e-6);
 
     let req = json!({"model": "unknown-model", "input": prompt});
     let (_, body) = post(&server, RESPONSES, 0, &req).await;
@@ -429,10 +512,9 @@ output_tokens = 60
         20
     );
     let (_, _, stats) = request(&server, "/llmsim/stats", 0, None).await;
-    assert!(
-        serde_json::from_str::<Value>(&stats).unwrap()["model_output_rates"]["unknown-model"]
-            .is_null()
-    );
+    let updated: Value = serde_json::from_str(&stats).unwrap();
+    assert_eq!(updated["instance_id"], id);
+    assert!(updated["model_output_rates"]["unknown-model"].is_null());
 }
 
 #[tokio::test]
@@ -798,4 +880,151 @@ output_tokens = 92
     drop(response);
     assert_eq!(stats.snapshot().active_requests, 0);
     assert_eq!(stats.snapshot().completion_tokens, 0);
+}
+
+// Stop polling immediately after each frame of interest, including the
+// terminal frame. A client need not poll through EOF to complete a request.
+async fn check_stream_accounting(path: &str, req: Value, inline_calls: Option<u64>) {
+    let (closing, terminal) = match path {
+        RESPONSES => (
+            "event: response.output_item.done",
+            "event: response.completed",
+        ),
+        MESSAGES => ("event: message_delta", "event: message_stop"),
+        CHAT => ("\"finish_reason\"", "data: [DONE]"),
+        _ => unreachable!(),
+    };
+    let model = req["model"].as_str().unwrap();
+    let delay_after = if path == MESSAGES && inline_calls.is_none() {
+        "event: content_block_stop"
+    } else {
+        closing
+    };
+    let config =
+        config("[model_profiles.\"*\"]\nttft_ms = 0\ntokens_per_second = 100\noutput_tokens = 8");
+    let shared = new_shared_stats();
+    let server = build_router(Arc::new(build_state(config, shared.clone()).unwrap()));
+    for stop_after in ["", closing, terminal] {
+        let response = server
+            .clone()
+            .oneshot(
+                Request::post(path)
+                    .header("content-type", "application/json")
+                    .body(Body::from(req.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut stream = response.into_body().into_data_stream();
+        let mut wire = String::new();
+        loop {
+            let bytes = stream.next().await.unwrap().unwrap();
+            let frame = std::str::from_utf8(&bytes).unwrap();
+            wire.push_str(frame);
+            if frame.contains(stop_after) {
+                break;
+            }
+            if frame.contains(delay_after) {
+                // Delayed polling of trailers must not slow the measured rate.
+                tokio::time::advance(std::time::Duration::from_secs(60)).await;
+            }
+        }
+        let finished = stop_after == terminal;
+        if !finished {
+            assert_eq!(shared.snapshot().active_requests, 1);
+        }
+        drop(stream);
+
+        let events = events(&wire);
+        let tokens = if finished {
+            let usage = match path {
+                RESPONSES => &completed(&events)["usage"]["output_tokens"],
+                MESSAGES => &events[events.len() - 2]["usage"]["output_tokens"],
+                CHAT => &events.last().unwrap()["usage"]["completion_tokens"],
+                _ => unreachable!(),
+            };
+            let tokens = usage.as_u64().unwrap();
+            assert!(tokens > 0);
+            tokens
+        } else {
+            0
+        };
+        let (_, _, snapshot) = request(&server, "/llmsim/stats", 0, None).await;
+        let stats: Value = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(stats["active_requests"], 0);
+        assert_eq!(stats["total_errors"], 0);
+        assert_eq!(stats["completion_tokens"], tokens);
+        let rate = &stats["model_output_rates"][model];
+        assert_eq!(rate["completed_streams"], u64::from(finished));
+        assert_eq!(rate["output_tokens"], tokens);
+        if finished {
+            let achieved = rate["achieved_tokens_per_second"].as_f64().unwrap();
+            assert!((achieved - 100.0).abs() < 5.0, "{achieved}");
+        } else {
+            assert!(rate["achieved_tokens_per_second"].is_null());
+        }
+        let calls = inline_calls.filter(|_| finished).unwrap_or(0);
+        assert_eq!(stats["shape_tool_calls"], calls);
+        assert_eq!(
+            stats["shape_tool_calls_by_name"],
+            if calls > 0 {
+                json!({"lookup": calls})
+            } else {
+                json!({})
+            }
+        );
+        assert_eq!(
+            stats["shape_output_tokens"],
+            inline_calls.map_or(0, |_| tokens)
+        );
+        if path == RESPONSES {
+            let id = events[0]["response"]["id"].as_str().unwrap();
+            let (status, _, _) = request(&server, &format!("{path}/{id}"), 0, None).await;
+            let expected = if finished {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(status, expected);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn responses_account_and_store_only_on_response_completed() {
+    let mut req = json!({"model": "gpt-4o", "stream": true, "input": "Hello"});
+    check_stream_accounting(RESPONSES, req.clone(), None).await;
+    req["input"] = json!(MARKED);
+    req["tools"] = json!([{"type": "function", "name": "lookup", "parameters": schema()}]);
+    check_stream_accounting(RESPONSES, req, Some(2)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn chat_accounts_for_inline_tools_and_text_only_on_done() {
+    let mut req = json!({
+        "model": "gpt-4o", "stream": true,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": schema()}}]
+    });
+    check_stream_accounting(CHAT, req.clone(), None).await;
+    let mut forced = req.clone();
+    forced["tool_choice"] = json!("required");
+    check_stream_accounting(CHAT, forced, None).await;
+    req["messages"][0]["content"] = json!(MARKED);
+    check_stream_accounting(CHAT, req.clone(), Some(2)).await;
+    req["messages"][0]["content"] = json!("[[llmsim:s=o7 seed=1]]");
+    check_stream_accounting(CHAT, req, Some(0)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn anthropic_accounts_for_completion_only_on_message_stop() {
+    let mut req = json!({
+        "model": "claude-sonnet-4-5", "stream": true, "max_tokens": 128,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "tools": [{"name": "lookup", "input_schema": schema()}]
+    });
+    check_stream_accounting(MESSAGES, req.clone(), None).await;
+    req["messages"][0]["content"] = json!(MARKED);
+    check_stream_accounting(MESSAGES, req, Some(2)).await;
 }
