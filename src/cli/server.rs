@@ -117,7 +117,7 @@ pub fn build_state(config: Config, stats: SharedStats) -> Result<AppState, Confi
 /// A running, embedded LLMSim server.
 pub struct ServerHandle {
     addr: SocketAddr,
-    stats: SharedStats,
+    state: Arc<AppState>,
     shutdown: Option<oneshot::Sender<()>>,
     task: Option<JoinHandle<std::io::Result<()>>>,
 }
@@ -134,9 +134,14 @@ impl ServerHandle {
         format!("http://{}", self.addr)
     }
 
-    /// Live statistics for this server.
+    /// Live request, token, and latency counters.
     pub fn stats(&self) -> StatsSnapshot {
-        self.stats.snapshot()
+        self.state.stats.snapshot()
+    }
+
+    /// The complete `GET /llmsim/stats` snapshot, including load-test statistics.
+    pub fn stats_snapshot(&self) -> impl serde::Serialize {
+        self.state.stats_snapshot()
     }
 
     /// Whether the server task is still running.
@@ -183,9 +188,8 @@ pub async fn start_server(config: Config) -> Result<ServerHandle, ServerError> {
         .parse()
         .map_err(|_| ServerError::Address(addr_str.clone()))?;
 
-    let stats = new_shared_stats();
-    let state = build_state(config, stats.clone())?;
-    let app = super::build_router(Arc::new(state));
+    let state = Arc::new(build_state(config, new_shared_stats())?);
+    let app = super::build_router(state.clone());
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -206,7 +210,7 @@ pub async fn start_server(config: Config) -> Result<ServerHandle, ServerError> {
 
     Ok(ServerHandle {
         addr,
-        stats,
+        state,
         shutdown: Some(tx),
         task: Some(task),
     })

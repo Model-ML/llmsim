@@ -2,7 +2,7 @@
 // Implements WebSocket transport for the OpenAI Responses API.
 // Reference: https://platform.openai.com/docs/guides/websocket-mode
 
-use super::handlers::{generate_responses_result, ResponseGenerationParams};
+use super::handlers::{generate_responses_result, responses_prompt, ResponseGenerationParams};
 use super::state::AppState;
 use crate::openai::websocket::{ClientEvent, ServerEvent};
 use crate::openai::ResponsesResponse;
@@ -185,14 +185,18 @@ async fn handle_ws_connection(mut socket: WebSocket, state: Arc<AppState>) {
                             &state,
                             &ResponseGenerationParams {
                                 model: &body.model,
-                                input: &body.input,
-                                instructions: &body.instructions,
                                 temperature: body.temperature,
                                 top_p: body.top_p,
                                 max_output_tokens: body.max_output_tokens,
                                 reasoning: &body.reasoning,
                                 text: &body.text,
-                                tools: body.tools.as_deref(),
+                                prompt: responses_prompt(
+                                    &state.config,
+                                    &body.model,
+                                    &body.input,
+                                    &body.instructions,
+                                    body.tools.as_deref(),
+                                ),
                                 http: false,
                             },
                         );

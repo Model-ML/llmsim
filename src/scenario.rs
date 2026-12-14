@@ -851,37 +851,53 @@ impl Resolution {
     }
 }
 
-/// The same step counter is used for inline playback and seeded faults.
 #[cfg(feature = "server")]
-pub(crate) fn tool_rounds(messages: &[ConversationMessage]) -> usize {
+fn tool_rounds(messages: &[ConversationMessage], skip_activations: bool) -> usize {
     messages
         .iter()
         .filter(|message| {
-            message.role == MessageRole::Assistant && !message.tool_call_ids.is_empty()
+            message.role == MessageRole::Assistant
+                && message
+                    .tool_call_ids
+                    .iter()
+                    .any(|id| !skip_activations || !id.starts_with("call_replay_activate_"))
         })
         .count()
 }
 
 #[cfg(feature = "server")]
-pub(crate) fn resolve_turn_shape(
+struct TurnShape<'a> {
+    shape: &'a str,
+    named: bool,
+    history: &'a [ConversationMessage],
+    session: u64,
+    step: usize,
+}
+
+#[cfg(feature = "server")]
+fn select_turn_shape(
     messages: &[ConversationMessage],
-    tools: &[ToolSpec],
-    allowlist: &[String],
-    output_cap: Option<u32>,
-    fallback_tokens: usize,
-) -> Result<Option<(Resolution, bool)>, ResolveError> {
-    let named = messages
+    latest_user: bool,
+) -> Result<Option<TurnShape<'_>>, ResolveError> {
+    let latest = messages
         .iter()
         .enumerate()
         .rev()
         .filter(|(_, message)| message.role == MessageRole::User)
         .find_map(|(index, message)| {
-            named_turn_shape_payloads(&message.text)
+            message
+                .text
+                .split(TURN_SHAPE_PREFIX)
+                .skip(1)
+                .filter(|tail| latest_user || tail.starts_with(NAMED_TURN_SHAPE_VERSION))
+                .filter_map(delimited_turn_shape_payload)
                 .last()
                 .map(|payload| (index, payload))
         });
-    let (user, payload) = if let Some(named) = named {
-        named
+    let (user, payload) = if let Some(latest) = latest {
+        latest
+    } else if latest_user {
+        return Ok(None);
     } else {
         let Some((index, message)) = messages
             .iter()
@@ -902,10 +918,36 @@ pub(crate) fn resolve_turn_shape(
         )
     };
     let (shape, seed) = split_turn_shape_payload(payload).ok_or(ResolveError::InvalidTurnShape)?;
-    let named = shape.starts_with(NAMED_TURN_SHAPE_VERSION);
-    let shape = shape
-        .strip_prefix(NAMED_TURN_SHAPE_VERSION)
-        .unwrap_or(shape);
+    let named_shape = shape.strip_prefix(NAMED_TURN_SHAPE_VERSION);
+    let history = &messages[user + 1..];
+    Ok(Some(TurnShape {
+        shape: named_shape.unwrap_or(shape),
+        named: named_shape.is_some(),
+        history,
+        session: hash_parts(&[payload.as_bytes(), &seed.to_le_bytes()]),
+        step: tool_rounds(history, named_shape.is_some()),
+    }))
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn resolve_turn_shape(
+    messages: &[ConversationMessage],
+    tools: &[ToolSpec],
+    allowlist: &[String],
+    latest_user: bool,
+    output_cap: Option<u32>,
+    fallback_tokens: usize,
+) -> Result<Option<(Resolution, bool)>, ResolveError> {
+    let Some(TurnShape {
+        shape,
+        named,
+        history,
+        session,
+        step,
+    }) = select_turn_shape(messages, latest_user)?
+    else {
+        return Ok(None);
+    };
     // Read one extra item so an oversized shape is rejected without
     // allocating a vector sized to the incoming prompt.
     let mut steps = shape.split(',').take(130).collect::<Vec<_>>();
@@ -958,30 +1000,16 @@ pub(crate) fn resolve_turn_shape(
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let history = &messages[user + 1..];
-    let is_activation = |id: &str| id.starts_with("call_replay_activate_");
-    let step = if named {
-        history
-            .iter()
-            .filter(|message| {
-                message.role == MessageRole::Assistant
-                    && message.tool_call_ids.iter().any(|id| !is_activation(id))
-            })
-            .count()
-    } else {
-        tool_rounds(history)
-    };
-    let session = turn_shape_session(payload, seed);
     let fingerprint = hash_parts(&[&session.to_le_bytes(), &(step as u64).to_le_bytes()]);
     let mut rng = SplitMix64::new(fingerprint);
     let cap = output_cap.map_or(32_768, |cap| cap as usize);
     let mut substituted = false;
     let turn = if let Some((n, named_calls, tokens)) = rounds.get(step) {
+        let permitted =
+            |name: &str| allowlist.is_empty() || allowlist.iter().any(|allowed| allowed == name);
         let mut candidates = tools
             .iter()
-            .filter(|tool| {
-                !tool.name.is_empty() && (allowlist.is_empty() || allowlist.contains(&tool.name))
-            })
+            .filter(|tool| !tool.name.is_empty() && permitted(&tool.name))
             .collect::<Vec<_>>();
         candidates.sort_by(|a, b| a.name.cmp(&b.name));
         candidates.dedup_by(|a, b| a.name == b.name);
@@ -1008,7 +1036,7 @@ pub(crate) fn resolve_turn_shape(
         };
         let activation = named_calls
             .iter()
-            .filter(|(name, _)| allowlist.iter().any(|allowed| allowed == name))
+            .filter(|(name, _)| permitted(name))
             .filter(|(name, _)| !candidates.iter().any(|tool| tool.name == *name))
             .filter_map(|(name, _)| match *name {
                 "exec_command" => Some("code_execution"),
@@ -1135,11 +1163,6 @@ fn shape_text(tokens: usize, rng: &mut SplitMix64) -> String {
 }
 
 #[cfg(feature = "server")]
-pub(crate) fn turn_shape_session(payload: &str, seed: i64) -> u64 {
-    hash_parts(&[payload.as_bytes(), &seed.to_le_bytes()])
-}
-
-#[cfg(feature = "server")]
 const TURN_SHAPE_PREFIX: &str = "[[llmsim:s=";
 
 #[cfg(feature = "server")]
@@ -1151,29 +1174,26 @@ fn delimited_turn_shape_payload(tail: &str) -> Option<&str> {
 }
 
 #[cfg(feature = "server")]
-fn named_turn_shape_payloads(text: &str) -> impl Iterator<Item = &str> {
-    text.split(TURN_SHAPE_PREFIX)
-        .skip(1)
-        .filter(|tail| tail.starts_with(NAMED_TURN_SHAPE_VERSION))
-        .filter_map(delimited_turn_shape_payload)
-}
-
-#[cfg(feature = "server")]
 fn split_turn_shape_payload(payload: &str) -> Option<(&str, i64)> {
     let (shape, seed) = payload.split_once(" seed=")?;
     Some((shape, seed.parse().ok()?))
 }
 
 #[cfg(feature = "server")]
-pub(crate) fn turn_shape_payload(text: &str) -> Option<(&str, i64)> {
-    let parse = |payload| split_turn_shape_payload(payload).map(|(_, seed)| (payload, seed));
-    if text.contains("[[llmsim:s=v2,") {
-        named_turn_shape_payloads(text).filter_map(parse).last()
-    } else {
-        parse(delimited_turn_shape_payload(
-            text.split_once(TURN_SHAPE_PREFIX)?.1,
-        )?)
+pub(crate) fn request_fault_seed(
+    run_seed: i64,
+    messages: &[ConversationMessage],
+    latest_user: bool,
+    attempt: u32,
+) -> u64 {
+    if let Ok(Some(turn)) = select_turn_shape(messages, latest_user) {
+        return fault_seed(run_seed, turn.session, turn.step, attempt);
     }
+    let user = messages.iter().position(|m| m.role == MessageRole::User);
+    let text = user.map_or("", |i| messages[i].text.as_str());
+    let session = crate::schema_fake::seed_from(text.as_bytes());
+    let step = tool_rounds(&messages[user.map_or(0, |i| i + 1)..], false);
+    fault_seed(run_seed, session, step, attempt)
 }
 
 /// Domain-separated random seed for a fault on a particular SDK attempt.
@@ -1757,6 +1777,54 @@ mod tests {
         resolve(messages, &tools(), Some("gpt-5"), &set())
             .unwrap()
             .unwrap()
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn inline_replay_selects_the_latest_complete_marker_across_versions() {
+        let mut history = vec![
+            user("[[llmsim:s=v2,o8 seed=1]]"),
+            user("Old [[llmsim:s=t1,o8... now [[llmsim:s=t2,t1,o8 seed=2]]"),
+            user("Excerpt [[llmsim:s=t1,o..."),
+        ];
+        let default = select_turn_shape(&history, false).unwrap().unwrap();
+        assert_eq!(default.shape, "o8");
+        let latest = select_turn_shape(&history, true).unwrap().unwrap();
+        assert_eq!(latest.shape, "t2,t1,o8");
+        assert!(select_turn_shape(&history[2..], true).unwrap().is_none());
+
+        history.push(user("[[llmsim:s=t0,o8 seed=3]]"));
+        assert_eq!(
+            resolve_turn_shape(&history, &tools(), &[], true, None, 8).unwrap_err(),
+            ResolveError::InvalidTurnShape
+        );
+    }
+
+    #[cfg(feature = "server")]
+    #[test]
+    fn inline_replay_activates_only_permitted_deferred_targets() {
+        let tools = [ToolSpec::new("activate_toolkit")];
+        let messages = [user("[[llmsim:s=v2,te1@20,o8 seed=2]]")];
+        let resolve = |allowlist: &[String]| {
+            resolve_turn_shape(&messages, &tools, allowlist, false, None, 8)
+                .unwrap()
+                .unwrap()
+        };
+        for allowlist in [vec![], vec!["exec_command".into()]] {
+            let (result, substituted) = resolve(&allowlist);
+            assert!(!substituted);
+            let SimTurn::ToolCalls { calls } = result.turn else {
+                panic!("Expected deferred tool activation");
+            };
+            assert_eq!(calls[0].name, "activate_toolkit");
+            assert_eq!(
+                calls[0].arguments,
+                json!({"toolkit_name": "code_execution"})
+            );
+        }
+        let (result, substituted) = resolve(&["activate_toolkit".into()]);
+        assert!(substituted);
+        assert!(matches!(result.turn, SimTurn::Assistant { .. }));
     }
 
     #[test]

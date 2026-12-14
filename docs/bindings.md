@@ -108,6 +108,26 @@ For [call assertions](api.md#call-log), pass
 `config: { server: { call_log: true } }` in Node or
 `config={"server": {"call_log": True}}` in Python.
 
+For [inline replay](load-test-profiles.md#inline-turn-shapes) on reused threads,
+set `response.shape_latest_user` to select the latest complete marker. In
+TypeScript, you can combine this setting with a model profile.
+
+```ts
+import type { LlmSimConfig } from "llmsim";
+
+const config: LlmSimConfig = {
+  response: { shape_latest_user: true },
+  model_profiles: {
+    "gpt-*": { ttft_ms: [50, 100], tokens_per_second: 100, output_tokens: 200 },
+  },
+};
+```
+
+Pass `config` to `Server.start({ config })`. In both languages, `stats()`
+includes the server's `instance_id`, replay counters, and `model_output_rates`.
+See [model profiles and usage](load-test-profiles.md#model-profiles-and-usage)
+for measuring the output rate between two snapshots.
+
 An invalid config raises `ValueError` in Python (when `Server(...)` is
 constructed) and rejects `Server.start()` in Node. A port that is already in
 use, or a script file that cannot be read, fails at start (`LlmSimError` in

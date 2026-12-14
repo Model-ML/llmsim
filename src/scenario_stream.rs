@@ -11,7 +11,7 @@
 // deltas, ahead of the answer.
 
 use crate::ids::{prefixed_id, unix_timestamp};
-use crate::latency::{pace_chunk, LatencyProfile, StreamPacer};
+use crate::latency::{finish_pacing, pace_chunk, LatencyProfile, StreamPacer};
 use crate::openai::{ChatCompletionChunk, Usage};
 use crate::scenario::ResolvedTiming;
 use crate::script::SimToolCall;
@@ -266,18 +266,16 @@ impl ScenarioChatStream {
             }
 
             let finish_reason = if tool_calls.is_empty() { "stop" } else { "tool_calls" };
-            if let Some(pacer) = output_pacer {
-                pacer.finish();
-            }
             let mut finish = ChatCompletionChunk::new(id.clone(), model.clone(), created)
                 .with_finish(finish_reason.to_string());
             if let Some(u) = usage {
                 finish = finish.with_usage(u);
             }
+            yield Ok(format_sse(&finish));
+            finish_pacing(output_pacer);
             if let Some(cb) = on_complete {
                 cb();
             }
-            yield Ok(format_sse(&finish));
             yield Ok("data: [DONE]\n\n".to_string());
         })
     }
@@ -290,7 +288,11 @@ pub trait StepFrames: Send + 'static {
     fn open(&mut self) -> Vec<String>;
     /// Frames for one reasoning or answer token.
     fn token(&mut self, reasoning: bool, token: &str) -> Vec<String>;
-    /// Frames that close open blocks, send tool calls and finish.
+    /// Flush pending items before `close` if the terminal frame has side effects.
+    fn finish_items(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+    /// Frames that close remaining blocks, send tool calls and finish.
     fn close(&mut self) -> Vec<String>;
 }
 
@@ -364,22 +366,27 @@ pub(crate) fn profiled_frames<F: StepFrames>(
                 return;
             }
         }
-        if let Some((mut pacer, tool_tokens)) = rate {
+        let pacer = if let Some((mut pacer, tool_tokens)) = rate {
             if tool_tokens > 0 {
                 pacer.wait(tool_tokens as f64 / slots as f64).await;
             }
-            pacer.finish();
+            Some(pacer)
         } else {
             let delay = pacing.inter_token();
             if !delay.is_zero() {
                 sleep(delay).await;
             }
+            None
+        };
+        for frame in frames.finish_items() {
+            yield Ok(frame);
         }
         let mut closing = frames.close().into_iter();
         let terminal = closing.next_back();
         for frame in closing {
             yield Ok(frame);
         }
+        finish_pacing(pacer);
         if let Some(cb) = on_complete {
             cb();
         }

@@ -275,6 +275,9 @@ pub struct ResponseConfig {
     /// Allowed function names for inline turn shapes. Empty permits every offered function.
     #[serde(default)]
     pub shape_tool_allowlist: Vec<String>,
+    /// Select the latest complete inline marker for both legacy and named shapes.
+    #[serde(default)]
+    pub shape_latest_user: bool,
     /// When set, streaming main-loop requests must include this text in system instructions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shape_main_loop_prompt: Option<String>,
@@ -331,6 +334,7 @@ impl Default for ResponseConfig {
     fn default() -> Self {
         Self {
             shape_tool_allowlist: Vec::new(),
+            shape_latest_user: false,
             shape_main_loop_prompt: None,
             shape_auxiliary_user_prompt: None,
             generator: default_generator(),

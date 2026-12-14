@@ -171,7 +171,7 @@ class Server:
         return f"{self.url}/openresponses/v1"
 
     def stats(self) -> dict[str, Any]:
-        """Request, token, and latency counters (same as ``GET /llmsim/stats``)."""
+        """Live snapshot matching ``GET /llmsim/stats``."""
         return json.loads(self._running().stats_json())
 
     def __repr__(self) -> str:

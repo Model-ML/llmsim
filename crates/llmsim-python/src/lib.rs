@@ -77,7 +77,7 @@ impl NativeServer {
         let running = guard
             .as_ref()
             .ok_or_else(|| LlmSimError::new_err("server is stopped"))?;
-        serde_json::to_string(&running.handle.stats())
+        serde_json::to_string(&running.handle.stats_snapshot())
             .map_err(|e| LlmSimError::new_err(e.to_string()))
     }
 

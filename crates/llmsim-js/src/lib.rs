@@ -83,7 +83,8 @@ impl NativeServer {
         let handle = guard
             .as_ref()
             .ok_or_else(|| Error::from_reason("server is stopped"))?;
-        serde_json::to_string(&handle.stats()).map_err(|e| Error::from_reason(e.to_string()))
+        serde_json::to_string(&handle.stats_snapshot())
+            .map_err(|e| Error::from_reason(e.to_string()))
     }
 
     /// Gracefully stop the server and wait for it to finish. Idempotent.

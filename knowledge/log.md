@@ -1,5 +1,14 @@
 # LLMSim Knowledge Update Log
 
+## 2026-12-14
+
+* [Load profiles](simulation/load-test-profiles.md) can restart legacy shapes
+  in reused threads. Faults follow the selected turn. Each simulator instance
+  reports cumulative pacing time and credits output at the terminal event.
+  The [bindings](foundations/language-bindings.md) share these HTTP counters.
+  Responses includes replayed searches in the context limit, counts invalid
+  declarations as errors and keys cached conversation prefixes on tool schemas.
+
 ## 2026-11-29
 
 * **Auxiliary request counts.** [Load profiles](simulation/load-test-profiles.md)

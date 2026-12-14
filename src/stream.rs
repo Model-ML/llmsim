@@ -2,7 +2,7 @@
 // Implements token-by-token streaming with realistic latency simulation.
 
 use crate::ids::{prefixed_id, unix_timestamp};
-use crate::latency::{pace_chunk, LatencyProfile, StreamPacer};
+use crate::latency::{finish_pacing, pace_chunk, LatencyProfile, StreamPacer};
 use crate::openai::{ChatCompletionChunk, Role, Usage};
 use async_stream::stream;
 use futures_core::Stream;
@@ -26,8 +26,8 @@ pub struct TokenStream {
     content: String,
     /// Token usage (included in final chunk if stream_options.include_usage is true)
     usage: Option<Usage>,
-    /// Callback to invoke when stream completes
     output_pacer: Option<StreamPacer>,
+    /// Callback to invoke when stream completes
     on_complete: Option<OnCompleteCallback>,
 }
 
@@ -125,9 +125,6 @@ impl TokenStream {
                     .with_content(token);
                 yield format_sse(&content_chunk);
             }
-            if let Some(pacer) = output_pacer {
-                pacer.finish();
-            }
 
             // Final chunk with finish_reason
             let mut finish_chunk = ChatCompletionChunk::new(id.clone(), model.clone(), created)
@@ -139,13 +136,11 @@ impl TokenStream {
             }
             yield format_sse(&finish_chunk);
 
-            // Done marker
-            yield "data: [DONE]\n\n".to_string();
-
-            // Invoke completion callback
+            finish_pacing(output_pacer);
             if let Some(callback) = on_complete {
                 callback();
             }
+            yield "data: [DONE]\n\n".to_string();
         })
     }
 

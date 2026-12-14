@@ -1,5 +1,5 @@
 # Build with the same Rust version as CI.
-FROM rust:1.99.0-slim-bookworm AS builder
+FROM rust:1.99.0-slim-bookworm@sha256:2c3a22f0a5533ea2dd5a16627bc841228151faa2d4de2644ac9987e4a2f1f2fa AS builder
 
 WORKDIR /app
 
@@ -15,7 +15,7 @@ COPY examples/scenarios ./examples/scenarios
 RUN cargo build --release --bin llmsim
 
 # Runtime stage
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
 WORKDIR /app
 
