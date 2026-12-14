@@ -8,13 +8,13 @@ use crate::ids::prefixed_compact_id;
 use serde::{Deserialize, Serialize};
 
 /// Role of a message in an Anthropic conversation.
-/// The Messages API only allows `user` and `assistant` (system content is a
-/// top-level `system` field, not a message role).
+/// The Messages API also accepts mid-conversation `system` messages.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     User,
     Assistant,
+    System,
 }
 
 /// A single message in the conversation. `content` is either a plain string or
@@ -274,6 +274,7 @@ fn flatten_prompt(system: Option<&SystemPrompt>, messages: &[AnthropicMessage]) 
         let role = match msg.role {
             Role::User => "user",
             Role::Assistant => "assistant",
+            Role::System => "system",
         };
         parts.push(format!("{}: {}", role, msg.content.extract_text()));
     }

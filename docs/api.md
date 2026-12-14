@@ -215,7 +215,7 @@ The response includes a `reasoning` output item before the `message`:
   ],
   "usage": {
     "input_tokens": 5,
-    "output_tokens": 8,
+    "output_tokens": 32,
     "total_tokens": 37,
     "output_tokens_details": {"reasoning_tokens": 24}
   }
@@ -941,6 +941,10 @@ curl http://localhost:8080/health
 curl http://localhost:8080/llmsim/stats
 ```
 
+Invalid JSON requests to Anthropic Messages and Count Tokens increment
+`anthropic_json_rejections` and `total_errors`. The server logs the extractor
+reason at WARN.
+
 #### Response
 
 ```json
@@ -954,6 +958,7 @@ curl http://localhost:8080/llmsim/stats
   "completion_tokens": 1500000,
   "total_tokens": 2000000,
   "total_errors": 150,
+  "anthropic_json_rejections": 0,
   "rate_limit_errors": 100,
   "server_errors": 30,
   "timeout_errors": 20,

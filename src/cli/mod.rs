@@ -2,6 +2,7 @@
 //!
 //! This module provides the `llmsim serve` command implementation.
 
+mod activity;
 mod anthropic_handlers;
 mod call_log;
 mod config;
@@ -11,6 +12,7 @@ mod gemini_handlers;
 mod handlers;
 mod jobs;
 pub mod limits;
+mod load_profile;
 pub mod prompt_cache;
 mod realtime;
 mod response_store;
@@ -22,6 +24,7 @@ pub mod validation;
 mod ws_handler;
 
 pub use config::{Config, ConfigError};
+pub use load_profile::{ModelProfile, TokenEstimate};
 pub use server::{build_state, start_server, ServerError, ServerHandle};
 pub use state::AppState;
 pub use ws_handler::ws_responses;
@@ -38,19 +41,23 @@ use tower_http::{cors::CorsLayer, trace::TraceLayer};
 /// Build the Axum router with all endpoints.
 /// Exposed for integration testing.
 pub fn build_router(state: Arc<AppState>) -> Router {
+    let track_generation =
+        axum::middleware::from_fn_with_state(state.clone(), activity::track_generation);
     let app = Router::new()
         .route("/health", get(handlers::health))
         .route("/llmsim/stats", get(handlers::get_stats))
         // OpenAI API routes
         .route(
             "/openai/v1/chat/completions",
-            post(handlers::chat_completions),
+            post(handlers::chat_completions).layer(track_generation.clone()),
         )
         .route("/openai/v1/models", get(handlers::list_models))
         .route("/openai/v1/models/{model_id}", get(handlers::get_model))
         .route(
             "/openai/v1/responses",
-            post(handlers::create_response).get(ws_handler::ws_responses),
+            post(handlers::create_response)
+                .layer(track_generation.clone())
+                .get(ws_handler::ws_responses),
         )
         .route(
             "/openai/v1/responses/{response_id}",
@@ -95,7 +102,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Anthropic API routes
         .route(
             "/anthropic/v1/messages",
-            post(anthropic_handlers::create_message),
+            post(anthropic_handlers::create_message).layer(track_generation),
         )
         .route(
             "/anthropic/v1/messages/count_tokens",
